@@ -124,6 +124,11 @@ class Spider:
                     self._extend = data
             except Exception:
                 pass
+        # ext: {"host": "https://mjv015.com"} 换域名不用改代码
+        host = self._extend.get("host") or self._extend.get("site") or ""
+        if isinstance(host, str) and host.strip().startswith("http"):
+            self.site = host.strip().rstrip("/")
+            self.header["Referer"] = self.site + self.HOME_PATH
 
     # ---------- 基础工具 ----------
     def _get_raw(self, url, referer=None):
