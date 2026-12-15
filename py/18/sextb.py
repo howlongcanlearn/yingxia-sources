@@ -248,7 +248,7 @@ class Spider(Spider):
             "Accept-Language": "en;q=0.9,zh-CN;q=0.8",
             "Connection": "keep-alive",
         }
-        self._cookie = ""
+        self._cookie = "PHPSESSID=cd82c61f3563d7980ebc81a81f74afc4;__suvt=7-9ffb0e582d859d0c9ae4e74da1bbdaf3;sx_pop=1.1797361550633
         try:
             self._cookie = self._parse_cookie_extend(extend) or ""
         except Exception:
