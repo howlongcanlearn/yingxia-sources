@@ -1,0 +1,2018 @@
+# -*- coding: utf-8 -*-
+# JavDB 网页版 TVBox 源 (映匣): 抓 javdb.com 网页, 不登录/无 token。
+# 取数先走宿主 self.net.req (cookie jar + CF solver, 正文在 content),
+# 失败回落 requests。榜单路径按 EmbySkin 网页抓取: 热播
+# /rankings/playback?p=daily|weekly|monthly, TOP250 /rankings/top
+# (t=0有码/1无码/2欧美/3FC2, 年份 t=y2025; 分区与年份共用 t, 年份优先)。
+# 普通分类筛选走网页参数 vft (1可下载/2含字幕/3含短评) + vst
+# (1发布日期/2磁链更新)。注: 热播/TOP250 网页版可能要求登录/VIP,
+# 未登录会被站方跳 /login 或 /plans, 列表为空属站方限制。
+# 播放线: 动态列 repo py/18/jav/ 每个 .py, 详情时并行展开各源内部
+# 线路 (源·线, 如 sextb·F4/sextb·SW; 5 线程总预算 25s, 按番号缓存,
+# 展开失败/超时回落该源单线)。已知 missav/Jable/18av 展开失败时
+# 仍走直连, 其余通用搜索->详情->播放 (LTX 优先 + 详情番号验证)。
+# 展开排序: LTX 源 (标题 LTX+番号, 或 LTX 且详情验到番号) 最前;
+# 其后 missav/Jable/18av/supjav/getav18 (找到该番号的才占位, 按此序;
+# ji 2026-12-17: ONE18 撤出优先档换 supjav, ONE 只剩预览仍降档;
+# 展开超时的优先源未知有无, 保留优先位回落单线, 确认没找到的不占位);
+# 其余找到的源按展开响应速度快慢排; 没找到的回落单线只作补位。
+# 例外: 展开后确认只有预览/预告线的源 (如 2026-12-17 起 ONE 游客
+# 只剩预览 MP4) 不进 LTX/优先档, 线名标「预览」并排到所有正片源
+# 之后、回落补位之前 —— 预览不能冒充正片排前面。
+# 展开调度优先源先跑 (否则字母序队列里排后的优先源易被慢源饿死超时)。
+# vod_play_from 总线路数上限 10 (内部线逐条计数): 先给 LTX 与优先源
+# 各留首线名额, 再填 LTX 内部线与其余源, 防内部线把优先源挤掉。
+# ji 2026-12-17: 优先五源每源只留一条线 —— 多线时选能播的最高画质
+# (显式分辨率优先; supjav 已知 VOE 720/1080 > TV 1080 重转流 >
+# ST > FST 480; 无画质标记时保持源内原序, 原序即源作者的可播优先序;
+# 预览/音频线不参与, 全是预览才留预览并降档)。18av_t 先不显示。
+# 目录双读失败回落写死清单: jsDelivr 分支树是搬家前旧快照 (无 jav
+# 子目录), GitHub API 未登录限流 60/时, VPN 共享出口两条路可同时
+# 为空 -> 有评论无播放线。回落清单是 2026-12-17 核实的仓库真实
+# 文件, 源文件仍走 raw 实时拉取, 不是假线。
+# 磁力线 (ji 2026-12-17 加回): 详情解析磁力 (LTX>UC>其余), cap 10
+# 之外一条「磁力网盘」线。映匣拒绝裸 magnet 且 App 不做离线, 播放
+# 时源读 ENV/cloudDrive 登录态推网盘离线取直链。能磁力离线的只有
+# 夸克/115/百度 (ji 2026-12-17 定序, 串行试, 首个 pending 锁定;
+# UC 无已验证网页磁力接口, 跳过);
+# 阿里/123/天翼/139 无磁力离线接口, 不列。
+import base64
+import html as _html
+import json
+import re
+import threading
+import time
+import urllib.parse
+
+import sys
+sys.path.append("..")
+try:
+    from base.spider import Spider as _BaseSpider
+except ImportError:
+    class _BaseSpider:
+        pass
+
+HOST = "https://javdb.com"
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+
+def _int2base(x, base):
+    chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if x < 0:
+        return "-" + _int2base(-x, base)
+    res = ""
+    while x > 0:
+        res = chars[x % base] + res
+        x = x // base
+    return res or "0"
+
+
+_WORD_RE = re.compile(r"\b\w+\b", re.ASCII)
+
+
+
+def _unpack_packer(p, a, c, k):
+    d = {}
+    cc = c
+    while cc > 0:
+        cc -= 1
+        key = _int2base(cc, a)
+        if cc < len(k) and k[cc]:
+            val = k[cc]
+        else:
+            val = key
+        d[key] = val
+    return _WORD_RE.sub(lambda m: d.get(m.group(0), m.group(0)), p)
+
+
+_BANNED_SLUGS = {
+    "chinese-subtitle",
+    "new",
+    "release",
+    "uncensored-leak",
+    "today-hot",
+    "weekly-hot",
+    "monthly-hot",
+    "genres",
+    "actresses",
+    "makers",
+    "series",
+    "tags",
+    "vip",
+    "saved",
+    "playlists",
+    "history",
+    "login",
+    "register",
+    "siro",
+    "luxu",
+    "gana"
+}
+
+
+
+def _clean(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", _html.unescape(text)).strip()
+
+
+class Spider(_BaseSpider):
+    filterable = True
+    # ji 2026-12-17: 18av_t 先不显示 (目录/回落清单/展开三处都过滤,
+    # 仓库里删不删文件都不影响; 要恢复删掉这一项即可)
+    _HIDDEN_SOURCES = frozenset(("18av_t.py",))
+
+    def getName(self):
+        return "JavDB"
+
+    def init(self, extend=""):
+        config = {}
+        if isinstance(extend, dict):
+            config = extend
+        elif isinstance(extend, str) and extend.strip().startswith("{"):
+            try:
+                config = json.loads(extend)
+            except ValueError:
+                config = {}
+        self._host = str(config.get("host") or HOST).rstrip("/")
+        self._github_dir = str(config.get("github_dir") or
+                               "howlongcanlearn/yingxia-sources/py/18/jav").strip().strip("/")
+        self._cookie = str(config.get("cookie") or config.get("Cookie") or "").strip()
+        self._drive_ext = {k: str(config.get(k) or "").strip() for k in
+                           ("quark_cookie", "pan115_cookie", "baidu_cookie", "uc_cookie")}
+        self._play_sources_cache = None
+        self._spider_cache = {}
+        self._vod_cache = {}      # (fname, code) -> 展开/播放共用的源详情 vod
+        self._vod_priority = {}   # (fname, code) -> LTX 排名 0=标题LTX+番号 1=LTX验到番号 2=其余
+        self._expand_cache = {}   # (fname, code) -> [(线名, 线序号), ...]
+        self._expand_elapsed = {} # (fname, code) -> 展开耗时秒 (排序用, 缓存命中不覆盖)
+        self._expand_inflight = set()
+        self._expand_lock = threading.Lock()
+        self._load_lock = threading.Lock()
+
+    def isVideoFormat(self, url):
+        return False
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        return None
+
+    # ---------- 取数: 宿主 net.req 优先 (过盾+cookie jar), 回落 requests ----------
+    def _get_text(self, url, cookie=""):
+        headers = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9",
+                   "Referer": self._host + "/"}
+        ck = cookie or getattr(self, "_cookie", "")
+        if ck:
+            headers["Cookie"] = ck
+        net = getattr(self, "net", None)
+        if net is not None:
+            try:
+                r = net.req(url, {"headers": headers, "cookie": True, "timeout": 55000})
+                if isinstance(r, dict):
+                    text = r.get("content") or ""
+                    if isinstance(text, bytes):
+                        text = text.decode("utf-8", "ignore")
+                    if text and "Just a moment" not in text and "cf-challenge" not in text:
+                        return text, url
+            except Exception:
+                pass
+        try:
+            import requests
+            r = requests.get(url, headers=headers, timeout=20)
+            return r.text, r.url
+        except Exception:
+            return "", url
+
+    # ---------- 列表解析 ----------
+    def _parse_list(self, page_html):
+        items = []
+        # 每条: <a href="/v/<id>" class="box"> ... </a>
+        for m in re.finditer(r'<a[^>]+href="(/v/[A-Za-z0-9]+)"[^>]*class="box"[^>]*>(.*?)</a>',
+                             page_html or "", re.S):
+            vid, chunk = m.group(1)[3:], m.group(2)
+            pic_m = re.search(r'<img[^>]+(?:data-src|src)="([^"]+)"', chunk)
+            title_m = re.search(r'class="video-title"[^>]*>(.*?)</div>', chunk, re.S)
+            code_m = re.search(r"<strong>(.*?)</strong>", title_m.group(1) if title_m else "", re.S)
+            code = _clean(code_m.group(1)) if code_m else ""
+            title = _clean(title_m.group(1)) if title_m else code
+            meta_m = re.search(r'class="meta"[^>]*>(.*?)</div>', chunk, re.S)
+            score_m = re.search(r'class="score"[^>]*>(.*?)</div>', chunk, re.S)
+            tags = [_clean(t) for t in re.findall(r'class="tag[^"]*"[^>]*>(.*?)</span>', chunk, re.S)]
+            remarks = " · ".join(x for x in [code, _clean(meta_m.group(1)) if meta_m else "",
+                                             _clean(score_m.group(1)) if score_m else ""] + tags if x)
+            items.append({"vod_id": vid, "vod_name": title or code or vid,
+                          "vod_pic": _html.unescape(pic_m.group(1)) if pic_m else "",
+                          "vod_remarks": remarks})
+        if items:
+            return items
+        # 榜单页兜底: .movie-list .item 内的 /v/ 链接未必带 class=box
+        seen = set()
+        for m in re.finditer(r'<a[^>]+href="(/v/[A-Za-z0-9]+)"[^>]*>(.*?)</a>',
+                             page_html or "", re.S):
+            vid, chunk = m.group(1)[3:], m.group(2)
+            if vid in seen or "<img" not in chunk:
+                continue
+            seen.add(vid)
+            pic_m = re.search(r'<img[^>]+(?:data-src|src)="([^"]+)"', chunk)
+            title_m = re.search(r'class="video-title"[^>]*>(.*?)</div>', chunk, re.S)
+            code_m = re.search(r"<strong>(.*?)</strong>", title_m.group(1) if title_m else chunk, re.S)
+            code = _clean(code_m.group(1)) if code_m else ""
+            title = _clean(title_m.group(1)) if title_m else code
+            tags = [_clean(t) for t in re.findall(r'class="tag[^"]*"[^>]*>(.*?)</span>', chunk, re.S)]
+            remarks = " · ".join(x for x in [code] + tags if x)
+            items.append({"vod_id": vid, "vod_name": title or code or vid,
+                          "vod_pic": _html.unescape(pic_m.group(1)) if pic_m else "",
+                          "vod_remarks": remarks})
+        return items
+
+    def _list_page(self, url, page, cnsub=""):
+        page_html, _ = self._get_text(url)
+        items = self._parse_list(page_html)
+        if cnsub in ("1", "0"):
+            def _has_cnsub(it):
+                return bool(re.search(r"中字|字幕|cnsub|chinese\s*sub",
+                                      (it.get("vod_name") or "") + " " +
+                                      (it.get("vod_remarks") or ""), re.I))
+            items = [it for it in items if _has_cnsub(it) == (cnsub == "1")]
+        return {"list": items, "page": page,
+                "pagecount": page + (1 if items else 0),
+                "limit": len(items), "total": len(items)}
+
+    # ---------- 首页/分类 ----------
+    _CATS = [
+        ("latest", "最新", "/"),
+        ("censored", "有码", "/"),
+        ("uncensored", "无码", "/uncensored"),
+        ("fc2", "FC2", "/fc2"),
+        ("western", "欧美", "/western"),
+        ("hot", "热播", "/rankings/playback"),
+        ("top250", "TOP250", "/rankings/top"),
+        ("rank_censored", "有码排行", "/rankings/movies?t=censored"),
+        ("rank_uncensored", "无码排行", "/rankings/movies?t=uncensored"),
+        ("rank_western", "欧美排行", "/rankings/movies?t=western"),
+        ("rank_fc2", "FC2排行", "/rankings/movies?t=fc2"),
+        ("rank_fanza", "FANZA奖", "/rankings/fanza_award"),
+        ("actors", "女优", "/actors"),
+        ("series_list", "系列", "/series"),
+        ("makers_list", "片商", "/makers"),
+        ("tags_list", "类别", "/tags"),
+        ("want", "想看", "/users/want_watch_videos"),
+        ("watched", "看过", "/users/watched_videos"),
+        ("lists", "我的清单", "/users/lists"),
+        ("favlists", "收藏清单", "/users/favorite_lists"),
+    ]
+
+    @staticmethod
+    def _flt(key, name, pairs, init=""):
+        return {"key": key, "name": name, "init": init,
+                "value": [{"n": n, "v": v} for n, v in pairs]}
+
+    @classmethod
+    def _filters(cls):
+        # 普通分类: 网页 vft 过滤 + vst 排序 (vft=6 LTX破解要 VIP, 不放)
+        list_flt = [
+            cls._flt("vft", "过滤", [("全部", ""), ("可下载", "1"),
+                                     ("含字幕", "2"), ("含短评", "3")]),
+            cls._flt("vst", "排序", [("默认", ""), ("发布日期", "1"),
+                                     ("磁链更新", "2")]),
+        ]
+        cnsub_flt = cls._flt("cnsub", "字幕", [("全部", ""), ("含中字", "1"),
+                                               ("无字幕", "0")])
+        try:
+            import datetime
+            cur_year = datetime.date.today().year
+        except Exception:
+            cur_year = 2026
+        years = [("全部", "")] + [(str(y), str(y))
+                                  for y in range(cur_year, 2007, -1)]
+        filters = {tid: list_flt for tid in
+                   ("latest", "censored", "uncensored", "fc2", "western")}
+        filters["hot"] = [
+            cls._flt("period", "周期", [("日榜", "daily"), ("周榜", "weekly"),
+                                        ("月榜", "monthly")], init="daily"),
+            cnsub_flt,
+        ]
+        # TOP250 分区与年份共用网页 t 参数, 不能叠加: 年份优先 (同 App 版)
+        filters["top250"] = [
+            cls._flt("zone", "分区", [("全部", ""), ("有码", "0"),
+                                      ("无码", "1"), ("欧美", "2"),
+                                      ("FC2", "3")]),
+            cls._flt("year", "年份", years),
+            cnsub_flt,
+        ]
+        period_flt = cls._flt("period", "周期", [("日榜", "daily"), ("周榜", "weekly"),
+                                                 ("月榜", "monthly")], init="daily")
+        for tid in ("rank_censored", "rank_uncensored", "rank_western", "rank_fc2"):
+            filters[tid] = [period_flt, cnsub_flt]
+        filters["rank_fanza"] = [cnsub_flt]
+        name_sort = cls._flt("nsort", "排序", [("默认", ""), ("名称A-Z", "name")])
+        filters["actors"] = [
+            cls._flt("zone", "分区", [("推荐", ""), ("有码", "censored"),
+                                      ("无码", "uncensored"), ("欧美", "western")]),
+            name_sort,
+        ]
+        filters["series_list"] = [
+            cls._flt("zone", "分区", [("全部/有码", ""), ("无码", "uncensored"),
+                                      ("欧美", "western")]),
+            name_sort,
+        ]
+        filters["makers_list"] = [
+            cls._flt("zone", "分区", [("全部/有码", ""), ("无码", "uncensored")]),
+            name_sort,
+        ]
+        # 女优/系列/片商详情(文件夹点入)共用过滤: 网页 f 参数
+        filters["folder"] = [
+            cls._flt("f", "过滤", [("全部", ""), ("可播放", "playable"),
+                                   ("单体作品", "single"), ("可下载", "download"),
+                                   ("含字幕", "cnsub")]),
+        ]
+        return filters
+
+    def homeContent(self, filter):
+        return {"class": [{"type_id": tid, "type_name": name}
+                          for tid, name, _ in self._CATS],
+                "filters": self._filters()}
+
+    def homeVideoContent(self):
+        return self.categoryContent("latest", 1, False, {})
+
+    @staticmethod
+    def _extend_dict(extend):
+        if isinstance(extend, dict):
+            return extend
+        if isinstance(extend, str) and extend.strip().startswith("{"):
+            try:
+                parsed = json.loads(extend)
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+        return {}
+
+
+    _ZONE_SLUGS = {"censored", "uncensored", "western", "fc2", "anime"}
+
+    def _folder_page(self, url, page, kind, nsort=""):
+        # kind: actor/series/maker/tag -> 文件夹条目, 点入走 categoryContent 前缀
+        page_html, _ = self._get_text(url)
+        folders, seen = [], set()
+        if kind == "tag":
+            pat = r'href="(/tags\?[^"]+)"[^>]*>(.*?)</a>'
+        else:
+            plural = {"actor": "actors", "series": "series", "maker": "makers"}[kind]
+            pat = r'href="/%s/([A-Za-z0-9_-]+)"[^>]*>(.*?)</a>' % plural
+        for m in re.finditer(pat, page_html or "", re.S):
+            slug, chunk = m.group(1), m.group(2)
+            if kind == "tag":
+                fid = "tag@" + slug.split("?", 1)[1]
+            else:
+                if slug in self._ZONE_SLUGS:
+                    continue
+                fid = kind + "@" + slug
+            name = _clean(chunk)
+            # 名称可能带作品数后缀, 原样保留; 空名(纯图链接)跳过等带名链接
+            if fid in seen or not name:
+                continue
+            seen.add(fid)
+            pic_m = re.search(r'<img[^>]+(?:data-src|src)="([^"]+)"', chunk)
+            folders.append({"vod_id": fid, "vod_name": name,
+                            "vod_pic": _html.unescape(pic_m.group(1)) if pic_m else "",
+                            "vod_remarks": {"actor": "女优", "series": "系列",
+                                            "maker": "片商", "tag": "类别"}[kind],
+                            "vod_tag": "folder"})
+        if nsort == "name":
+            folders.sort(key=lambda it: it["vod_name"].lower())
+        return {"list": folders, "page": page,
+                "pagecount": page + (1 if folders else 0),
+                "limit": len(folders), "total": len(folders)}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        tid = str(tid or "latest")
+        page = max(1, int(pg or 1))
+        ext = self._extend_dict(extend)
+        def pick(key, allowed, default=""):
+            val = str(ext.get(key) or "").strip()
+            return val if val in allowed else default
+        params = {}
+        cnsub = ""
+        if tid in ("want", "watched", "lists", "favlists") and not getattr(self, "_cookie", ""):
+            return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+        if tid.startswith("list@"):
+            if not getattr(self, "_cookie", ""):
+                return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+            lid = tid.split("@", 1)[1]
+            return self._list_page(self._host + "/users/list_detail?id=" + lid + "&page=" + str(page), page)
+        # 文件夹点入: actor@/series@/maker@/tag@ 直接拼网页路径
+        for prefix, base in (("actor@", "/actors/"), ("series@", "/series/"),
+                             ("maker@", "/makers/")):
+            if tid.startswith(prefix):
+                slug = tid.split("@", 1)[1]
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+                    return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+                f = pick("f", ("playable", "single", "download", "cnsub"))
+                if f:
+                    params["f"] = f
+                params["page"] = str(page)
+                return self._list_page(self._host + base + slug + "?" +
+                                       urllib.parse.urlencode(params), page)
+        if tid.startswith("tag@"):
+            for k, v in urllib.parse.parse_qsl(tid.split("@", 1)[1]):
+                params[k] = v
+            params["page"] = str(page)
+            return self._list_page(self._host + "/tags?" +
+                                   urllib.parse.urlencode(params), page)
+        path = dict((t, p) for t, _, p in self._CATS).get(tid)
+        if path is None:
+            return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+        if tid in ("actors", "series_list", "makers_list", "tags_list"):
+            kind = {"actors": "actor", "series_list": "series",
+                    "makers_list": "maker", "tags_list": "tag"}[tid]
+            zone = pick("zone", ("censored", "uncensored", "western"))
+            url = self._host + path + ("/" + zone if zone and tid != "tags_list" else "")
+            url += "?page=" + str(page)
+            return self._folder_page(url, page, kind,
+                                     nsort=pick("nsort", ("name",)))
+        if tid.startswith("rank_"):
+            if tid != "rank_fanza":
+                params["p"] = pick("period", ("daily", "weekly", "monthly"), "daily")
+            cnsub = pick("cnsub", ("1", "0"))
+            base, _, query = path.partition("?")
+            for k, v in urllib.parse.parse_qsl(query):
+                params[k] = v
+            params["page"] = str(page)
+            return self._list_page(self._host + base + "?" +
+                                   urllib.parse.urlencode(params), page, cnsub=cnsub)
+        elif tid == "hot":
+            params["p"] = pick("period", ("daily", "weekly", "monthly"), "daily")
+            cnsub = pick("cnsub", ("1", "0"))
+            # 热播榜网页无分页参数, 只取第一页
+            result = self._list_page(
+                self._host + path + "?" + urllib.parse.urlencode(params),
+                page, cnsub=cnsub)
+            result["pagecount"] = 1
+            return result
+        elif tid == "top250":
+            year = pick("year", tuple(str(y) for y in range(2008, 2100)))
+            zone = pick("zone", ("0", "1", "2", "3"))
+            if year:
+                params["t"] = "y" + year
+            elif zone:
+                params["t"] = zone
+            cnsub = pick("cnsub", ("1", "0"))
+        else:
+            vft = pick("vft", ("1", "2", "3"))
+            vst = pick("vst", ("1", "2"))
+            if tid == "latest" and not vst:
+                vst = "1"  # 最新默认按发布日期
+            if vft:
+                params["vft"] = vft
+            if vst:
+                params["vst"] = vst
+        if tid in ("lists", "favlists"):
+            page_html, _ = self._get_text(self._host + path)
+            folders = []
+            seen = set()
+            for m in re.finditer(r'href="(?:/users/list_detail\?id=|/lists/)([A-Za-z0-9_-]+)"[^>]*>(.*?)</a>', page_html or "", re.S):
+                lid, name = m.group(1), _clean(m.group(2))
+                if lid in seen or not name:
+                    continue
+                seen.add(lid)
+                folders.append({"vod_id": "list@" + lid, "vod_name": name, "vod_pic": "", "vod_remarks": "清单", "vod_tag": "folder"})
+            return {"list": folders, "page": page, "pagecount": 1, "limit": len(folders), "total": len(folders)}
+        if "?" in path:
+            path, _, query = path.partition("?")
+            for k, v in urllib.parse.parse_qsl(query):
+                params.setdefault(k, v)
+        params["page"] = str(page)
+        return self._list_page(
+            self._host + path + "?" + urllib.parse.urlencode(params),
+            page, cnsub=cnsub)
+
+    def searchContent(self, key, quick=False, pg=1):
+        keyword = str(key or "").strip()
+        page = max(1, int(pg or 1))
+        if not keyword:
+            return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+        url = (self._host + "/search?q=" + urllib.parse.quote(keyword) +
+               "&f=all&page=" + str(page))
+        return self._list_page(url, page)
+
+
+    @staticmethod
+    def _parse_reviews(page_html):
+        html_text = page_html or ""
+        reviews = []
+        def add(text):
+            text = _clean(text)
+            # 过滤「更多/加载」按钮与 VIP 提示等非正文
+            if not text or len(text) < 2:
+                return
+            if re.fullmatch(r"(更多|加载.*|查看全部.*|短[評评]|.*(?:VIP|會員|会员).*(?:查看|解锁|解鎖|专享|專享).*)", text):
+                return
+            if text not in reviews:
+                reviews.append(text)
+        # 1) 真结构: dt.review-item (排除 more/list-more) 内的 .content p
+        for cls, block in re.findall(
+                r'<dt[^>]+class=["\']([^"\']*review-item[^"\']*)["\'][^>]*>(.*?)</dt>',
+                html_text, re.S):
+            if "more" in cls.split():
+                continue
+            # 正文可能多段 <p>, 全部拼上 (只取首段会截断)
+            ps = re.findall(r"<p[^>]*>(.*?)</p>", block, re.S)
+            if ps:
+                add(" ".join(ps))
+            else:
+                body = re.search(r'class=["\'][^"\']*\bcontent\b[^"\']*["\'][^>]*>(.*?)</div>',
+                                 block, re.S)
+                if body:
+                    add(body.group(1))
+        if reviews:
+            return reviews
+        # 1b) 评论子页 /v/<id>/reviews/<hotly|lastest>: div.review-item[id^=review-item-]
+        #     > div.content (无 <p>, RPbro/javdbapi fixture 实证)
+        for block in re.findall(
+                r'<div[^>]+class=["\'][^"\']*review-item[^"\']*["\'][^>]+id=["\']review-item-[^"\']*["\'][^>]*>(.*?)</div>\s*</div>',
+                html_text, re.S):
+            body = re.search(r'class=["\'][^"\']*\bcontent\b[^"\']*["\'][^>]*>(.*?)</div>',
+                             block, re.S)
+            if body:
+                add(body.group(1))
+        if not reviews:
+            # 上面嵌套 div 正则对不上时, 直接抓 review-item 后的 .content
+            for body in re.findall(
+                    r'id=["\']review-item-[^"\']*["\'][\s\S]{0,2000}?class=["\'][^"\']*\bcontent\b[^"\']*["\'][^>]*>(.*?)</div>',
+                    html_text):
+                add(body)
+        if reviews:
+            return reviews
+        # 2) 容器内所有 .content p (review-items/movie-review-list/review-list)
+        for pat in (r'class=["\'][^"\']*review-items[^"\']*["\'][^>]*>(.*?)</dl>',
+                    r'class=["\'][^"\']*(?:movie-review-list|review-list)[^"\']*["\'][^>]*>(.*?)</(?:dl|div|ul)>'):
+            for container in re.findall(pat, html_text, re.S):
+                for r in re.findall(r'class=["\'][^"\']*\bcontent\b[^"\']*["\'][^>]*>\s*<p[^>]*>(.*?)</p>',
+                                    container, re.S):
+                    add(r)
+            if reviews:
+                return reviews
+        # 3) 旧兜底 class
+        for pat in (r'class=["\'][^"\']*review-content[^"\']*["\'][^>]*>(.*?)</div>',
+                    r'class=["\'][^"\']*review-body[^"\']*["\'][^>]*>(.*?)</div>',
+                    r'class=["\'][^"\']*comment-content[^"\']*["\'][^>]*>(.*?)</div>',
+                    r'class=["\'][^"\']*media-content[^"\']*["\'][^>]*>\s*<div class=["\']content["\'][^>]*>\s*<p[^>]*>(.*?)</p>'):
+            for r in re.findall(pat, html_text, re.S):
+                add(r)
+            if reviews:
+                break
+        return reviews
+
+    # ---------- 详情 ----------
+    def detailContent(self, ids):
+        vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids).strip()
+        if vid.startswith(("list@", "actor@", "series@", "maker@", "tag@")):
+            return self.categoryContent(vid, 1, False, {})
+        if not re.fullmatch(r"[A-Za-z0-9]{1,32}", vid):
+            return {"list": []}
+        page_html, _ = self._get_text(self._host + "/v/" + vid)
+        if not page_html:
+            return {"list": []}
+        title_m = re.search(r'<h2 class="title[^"]*"[^>]*>(.*?)</h2>', page_html, re.S)
+        title = _clean(title_m.group(1)) if title_m else vid
+        code_m = re.search(r"<strong>(.*?)</strong>", title_m.group(1) if title_m else "", re.S)
+        code = _clean(code_m.group(1)) if code_m else ""
+        if not code:
+            cm = re.search(r"番[號号][^<]*</strong>\s*<span[^>]*>([^<]+)</span>", page_html)
+            code = _clean(cm.group(1)) if cm else ""
+        pic_m = re.search(r'class="video-cover"[^>]+src="([^"]+)"', page_html) or \
+            re.search(r'property="og:image"[^>]+content="([^"]+)"', page_html)
+        # 信息面板: <strong>标签:</strong> <span class="value">...</span> / 链接列
+        info = {}
+        for lm in re.finditer(r"<strong>([^<]{1,12})[:：]</strong>\s*<span[^>]*>(.*?)</span>",
+                              page_html, re.S):
+            info[_clean(lm.group(1))] = lm.group(2)
+        def field(*names):
+            for n in names:
+                if n in info:
+                    return _clean(info[n])
+            return ""
+        actors = [_clean(a) for a in re.findall(r'href="/actors/[A-Za-z0-9]+"[^>]*>(.*?)</a>',
+                                                page_html, re.S)]
+        tags = [_clean(t) for t in re.findall(r'href="/tags\?[^"]*"[^>]*>(.*?)</a>',
+                                              page_html, re.S)]
+        magnet_items = self._parse_magnets(page_html)
+        magnets = len(magnet_items)
+        magnet_login = (not magnet_items and "magnets-content" in page_html
+                        and bool(re.search(r"请先登录|請先登入", page_html)))
+        # 短评: 网页真结构 (EmbySkin F12 实证) dl.review-items >
+        # dt.review-item > div.review-title + div.content > p;
+        # 旧版只认 review-content 等不存在的 class, 故一直抓不到。
+        reviews = self._parse_reviews(page_html)
+        if not reviews:
+            # 详情 HTML 不内嵌评论 (ji debug 实证 review-items:无)。
+            # 网页评论子页只实证了 /v/<id>/reviews/lastest (站方拼写,
+            # RPbro/javdbapi + 老司机源码); hotly 是 App API 的
+            # /v1/reviews/hotly, 网页 /v/<id>/reviews/hotly 未实证。
+            # ji 要热门: 先试 hotly, 一条都拿不到再退 lastest,
+            # 保证至少有评论, 不再整页为空。App API 已 UpgradeRequired。
+            try:
+                for route in ("hotly", "lastest"):
+                    for pg in (1, 2):
+                        sub_html, _ = self._get_text(
+                            self._host + "/v/" + vid + "/reviews/" + route +
+                            ("?page=" + str(pg) if pg > 1 else ""))
+                        got = self._parse_reviews(sub_html or "")
+                        before = len(reviews)
+                        for r in got:
+                            if r not in reviews:
+                                reviews.append(r)
+                        if len(reviews) == before or len(reviews) >= 30:
+                            break
+                    if reviews:
+                        break
+            except Exception:
+                pass
+        reviews = reviews[:30]
+        maker = field("片商", "メーカー")
+        series = field("系列")
+        head_bits = [b for b in [title,
+                                 ("片商: " + maker) if maker else "",
+                                 ("系列: " + series) if series else "",
+                                 ("磁力 " + str(magnets)) if magnets else
+                                 ("磁力需登录" if magnet_login else ""),
+                                 field("評分", "评分")] if b]
+        content = " · ".join(head_bits)
+        if reviews:
+            clean = [re.sub(r"magnet:\?\S+", "[磁力已隐藏]", r) for r in reviews]
+            content += "\n短评:\n" + "\n".join(
+                "%d. %s" % (i + 1, r) for i, r in enumerate(clean))
+        if magnet_items:
+            content += "\n磁力网盘: 点选集后等约10秒看弹窗进度; 未下完再点同一集续查; 容量不足会明确提示。"
+        content_bits = [content]
+        sources = self._play_sources()
+        lines = self._expanded_lines(sources, code)
+        if magnet_items:
+            eps = []
+            for it in magnet_items[:12]:
+                tag = "LTX " if it["ltx"] else ("UC " if it["uc"] else "")
+                label = (tag + (it["size"] + " " if it["size"] else "") +
+                         (it["name"] or code or "磁力"))[:60]
+                label = label.replace("$", " ").replace("#", " ")
+                eps.append("%s$%s|javdb_size=%d" % (label, it["uri"], int(it["size_bytes"] or 0)))
+            lines = lines + [("磁力网盘", "#".join(eps))]
+        vod = {
+            "vod_id": vid,
+            "vod_name": title,
+            "vod_pic": _html.unescape(pic_m.group(1)) if pic_m else "",
+            "vod_remarks": code,
+            "vod_year": field("日期")[:4],
+            "vod_area": "",
+            "vod_actor": ", ".join(dict.fromkeys(a for a in actors if a)),
+            "vod_director": field("導演", "导演"),
+            "vod_class": ", ".join(dict.fromkeys(t for t in tags if t)),
+            "vod_content": content_bits[0],
+            "vod_play_from": "$$$".join(name for name, _ in lines),
+            "vod_play_url": "$$$".join(ep for _, ep in lines),
+        }
+        return {"list": [vod]}
+
+    def playerContent(self, flag, id, vipFlags=None):
+        raw = str(id or "").rsplit("$", 1)[-1].strip()
+        if raw.startswith("dyn:"):
+            parts = raw.split(":", 3)
+            if len(parts) >= 3:
+                idx = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() else 0
+                return self._play_dynamic(parts[1], parts[2], idx)
+        if raw.lower().startswith(("magnet:", "ed2k:")):
+            size = 0
+            if "|javdb_size=" in raw:
+                raw, _, tail = raw.partition("|javdb_size=")
+                size = int(tail) if tail.strip().isdigit() else 0
+            return self._play_magnet(raw, size)
+        return {"parse": 0, "url": "", "header": {}, "msg": "无播放线"}
+
+    # ---------- 磁力解析 + 网盘离线 ----------
+    @staticmethod
+    def _parse_magnets(page_html):
+        h = page_html or ""
+        m = re.search(r'id=["\']magnets-content["\']', h)
+        scope = h[m.start():] if m else h
+        starts = [mm.start() for mm in re.finditer(
+            r'<div[^>]+class=["\'][^"\']*\bitem\b[^"\']*["\'][^>]*>', scope)]
+        chunks = [scope[s:(starts[i + 1] if i + 1 < len(starts) else len(scope))]
+                  for i, s in enumerate(starts)] or [scope]
+        out, seen = [], set()
+        for ch in chunks:
+            if "magnet-name" not in ch and "magnet:" not in ch and "ed2k:" not in ch:
+                continue
+            mm = (re.search(r'class=["\'][^"\']*magnet-name[^"\']*["\'][\s\S]*?'
+                            r'<a[^>]+href=["\']((?:magnet|ed2k):[^"\']+)["\']', ch, re.I)
+                  or re.search(r'href=["\']((?:magnet|ed2k):[^"\']+)["\']', ch, re.I)
+                  or re.search(r'data-clipboard-text=["\']((?:magnet|ed2k):[^"\']+)["\']', ch, re.I))
+            if not mm:
+                continue
+            uri = _html.unescape(mm.group(1)).strip()
+            hm = (re.search(r'urn:btih:([A-Za-z0-9]+)', uri, re.I)
+                  or re.search(r'ed2k://\|file\|[^|]*\|\d+\|([A-Fa-f0-9]{32})\|', uri))
+            key = hm.group(1).lower() if hm else uri.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            name_m = re.search(r'class=["\'][^"\']*\bname\b[^"\']*["\'][^>]*>(.*?)</span>', ch, re.S)
+            name = _clean(name_m.group(1)) if name_m else ""
+            if not name:
+                dn = re.search(r'[?&]dn=([^&]+)', uri)
+                name = re.sub(r'^\[javdb\.com\]', '',
+                              urllib.parse.unquote(dn.group(1)) if dn else "")
+            meta_m = re.search(r'class=["\'][^"\']*\bmeta\b[^"\']*["\'][^>]*>(.*?)</span>', ch, re.S)
+            meta = _clean(meta_m.group(1)) if meta_m else ""
+            size_m = re.search(r'([\d.,]+)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|B)\b', meta, re.I)
+            mult = {'B': 1, 'KB': 1024, 'KIB': 1024, 'MB': 1024 ** 2, 'MIB': 1024 ** 2,
+                    'GB': 1024 ** 3, 'GIB': 1024 ** 3, 'TB': 1024 ** 4, 'TIB': 1024 ** 4}
+            size_bytes = (float(size_m.group(1).replace(',', ''))
+                          * mult[size_m.group(2).upper()]) if size_m else 0
+            tags = [_clean(t) for t in re.findall(
+                r'class=["\'][^"\']*\btag\b[^"\']*["\'][^>]*>(.*?)</span>', ch, re.S)]
+            probe = re.sub(r'【[^】]*】', ' ', name + " " + uri + " " + " ".join(tags))
+            is_ltx = bool(re.search(r'(?<![A-Za-z])LTX(?![A-Za-z])|流出', probe, re.I))
+            is_uc = bool(re.search(r'(?<![A-Za-z0-9])UC(?![A-Za-z0-9])', probe, re.I))
+            rank = 0 if is_ltx else (1 if (is_uc or re.search(r'破解|uncensored', probe, re.I)) else 2)
+            out.append({"name": name, "uri": uri, "hash": key,
+                        "size": size_m.group(0) if size_m else "",
+                        "size_bytes": size_bytes, "ltx": is_ltx, "uc": is_uc,
+                        "rank": rank})
+        out.sort(key=lambda x: (x["rank"], -x["size_bytes"]))
+        return out
+
+    def _drive_login(self, env_key, cloud_field):
+        ext = (getattr(self, "_drive_ext", None) or {}).get(env_key) or ""
+        if ext:
+            return ext
+        env = getattr(self, "env", None)
+        if env is not None:
+            try:
+                v = env.get(env_key, "") or ""
+                if v:
+                    return str(v)
+            except Exception:
+                pass
+        cd = getattr(self, "cloudDrive", None)
+        try:
+            if isinstance(cd, dict):
+                return str(cd.get(cloud_field) or "")
+            return str(getattr(cd, cloud_field, "") or "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _drive_req(method, url, cookie, data=None, json_body=None, ua=None,
+                   referer=None, timeout=5, raw=None, extra=None):
+        import requests
+        headers = {"User-Agent": ua or ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                        "AppleWebKit/537.36 Chrome/124.0 Safari/537.36")}
+        if cookie:
+            headers["Cookie"] = cookie
+        if referer:
+            headers["Referer"] = referer
+        if extra:
+            headers.update(extra)
+        resp = requests.request(method, url, headers=headers,
+                                data=raw if raw is not None else data,
+                                json=json_body, timeout=timeout)
+        try:
+            return resp.status_code, resp.json()
+        except Exception:
+            return resp.status_code, {"_text": (resp.text or "")[:300]}
+
+    @staticmethod
+    def _fmt_size(n):
+        n = float(n or 0)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if n < 1024 or unit == "TB":
+                return "%.1f%s" % (n, unit)
+            n /= 1024.0
+
+    def _drive_free(self, name, cookie):
+        # best-effort 剩余容量 (字节), 查不到返回 None 不拦截
+        try:
+            if name == "百度":
+                _, r = self._drive_req("GET", "https://pan.baidu.com/api/quota?checkfree=1&checkexpire=1", cookie, ua="netdisk;11.0.0;android-android;13")
+                if r.get("free") is not None:
+                    return int(r["free"])
+                if r.get("total") is not None:
+                    return int(r["total"]) - int(r.get("used") or 0)
+            elif name in ("夸克", "UC"):
+                api = "https://drive-pc.quark.cn/1/clouddrive" if name == "夸克" else "https://pc-api.uc.cn/1/clouddrive"
+                _, r = self._drive_req("GET", api + "/member?pr=ucpro&fr=pc", cookie, referer="https://pan.quark.cn" if name == "夸克" else "https://drive.uc.cn")
+                d = r.get("data") or {}
+                total = d.get("total_capacity") or d.get("capacity") or d.get("total")
+                used = d.get("used_capacity") or d.get("used") or 0
+                if total:
+                    return int(total) - int(used)
+            elif name == "115":
+                _, r = self._drive_req("GET", "https://webapi.115.com/files/index_info?count_space=1", cookie, referer="https://115.com/")
+                d = r.get("data") or r
+                total = d.get("total") or d.get("space_total") or d.get("capacity")
+                used = d.get("used") or d.get("space_used") or 0
+                free = d.get("free") or d.get("space_free")
+                if free is not None:
+                    return int(free)
+                if total:
+                    return int(total) - int(used)
+        except Exception:
+            pass
+        return None
+
+    def _play_magnet(self, uri, size_bytes=0):
+        # ji 定序: 夸克 > 115 > 百度 > UC (串行, 首个 pending 锁定不并行)
+        drives = (("夸克", "quark_cookie", "quarkCookie", self._magnet_quark_uc),
+                  ("115", "pan115_cookie", "pan115Cookie", self._magnet_115),
+                  ("百度", "baidu_cookie", "baiduCookie", self._magnet_baidu),
+                  ("UC", "uc_cookie", "ucCookie", self._magnet_quark_uc))
+        errors, tried = [], []
+        deadline = time.time() + 25
+        for name, env_key, field, fn in drives:
+            if tried and time.time() > deadline:
+                errors.append("网盘接口超时, 已试" + "/".join(tried) + ", 再点同一集重试")
+                break
+            cookie = self._drive_login(env_key, field)
+            if not cookie:
+                continue
+            tried.append(name)
+            if size_bytes:
+                free = self._drive_free(name, cookie)
+                if free is not None and free < size_bytes:
+                    errors.append("%s 容量不足: 需 %s, 剩余 %s, 已跳过该盘"
+                                  % (name, self._fmt_size(size_bytes), self._fmt_size(free)))
+                    continue
+            try:
+                got = fn(uri, cookie, name)
+            except Exception as e:
+                got = {"msg": "%s 异常: %s" % (name, e)}
+            if got.get("url"):
+                return {"parse": 0, "url": got["url"],
+                        "header": got.get("header") or {}, "msg": ""}
+            errors.append(got.get("msg") or (name + " 未取到直链"))
+            if got.get("pending"):
+                break
+        if not tried:
+            msg = ("磁力需网盘离线: 先在映匣 设置>网盘账号 登录 夸克/115/百度/UC "
+                   "任一, 再允许本订阅使用该登录信息, 然后重试这一集。"
+                   "阿里/123/天翼/139 无磁力离线接口。")
+        else:
+            msg = "；".join(errors)
+        return {"parse": 0, "url": "", "header": {}, "msg": msg}
+
+    # ---------- 磁力离线: 夸克 wg 两步 / 115 ct=offline / 百度两步 ----------
+    # 2026-12-17 真机四盘全挂后按公开实现重写 (此前三盘路径/参数均为猜测):
+    # 夸克 offline/task/create 不存在 (404), 真流程 drive.quark.cn
+    # offline/download/parse -> system_path -> submit, body wg 加密信封
+    # (qrypt/QuarkPlusPlus/Cloudn 实测); UC 无已验证同形接口, 诚实跳过。
+    # 115 space 在根路径 ct=offline (旧 web/lixian/?ct=lixian 无 sign)。
+    # 百度须先 query_magnetinfo 再 add_task 带 selected_idx (旧单发
+    # add_task 报 source url not support)。
+
+    @staticmethod
+    def _aes128_cbc_encrypt(key, iv, data):
+        # 纯 Python AES-128-CBC (映匣运行时无 cryptography), data 已 PKCS7
+        sbox = (
+            0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+            0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+            0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+            0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+            0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+            0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+            0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+            0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+            0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+            0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+            0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+            0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+            0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+            0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+            0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+            0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16)
+        rcon = (0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36)
+        w = [list(key[i:i+4]) for i in range(0, 16, 4)]
+        for i in range(4, 44):
+            t = list(w[i-1])
+            if i % 4 == 0:
+                t = [sbox[t[1]] ^ rcon[i//4-1], sbox[t[2]], sbox[t[3]], sbox[t[0]]]
+            w.append([w[i-4][j] ^ t[j] for j in range(4)])
+        def xtime(a):
+            return ((a << 1) ^ 0x1b) & 0xff if a & 0x80 else a << 1
+        out, prev = bytearray(), list(iv)
+        for off in range(0, len(data), 16):
+            s = [data[off+i] ^ prev[i] for i in range(16)]  # column-major state
+            for rnd in range(11):
+                s = [s[i] ^ w[rnd*4 + i//4][i % 4] for i in range(16)]
+                if rnd == 10:
+                    break
+                s = [sbox[b] for b in s]
+                s = [s[(i % 4) + 4*((i//4 + i % 4) % 4)] for i in range(16)]  # ShiftRows
+                if rnd < 9:
+                    m = []
+                    for c in range(4):
+                        a = s[c*4:c*4+4]
+                        m += [xtime(a[0]) ^ xtime(a[1]) ^ a[1] ^ a[2] ^ a[3],
+                              a[0] ^ xtime(a[1]) ^ xtime(a[2]) ^ a[2] ^ a[3],
+                              a[0] ^ a[1] ^ xtime(a[2]) ^ xtime(a[3]) ^ a[3],
+                              xtime(a[0]) ^ a[0] ^ a[1] ^ a[2] ^ xtime(a[3])]
+                    s = m
+            prev = s
+            out += bytes(s)
+        return bytes(out)
+
+    @classmethod
+    def _wg_encode(cls, obj):
+        # 夸克 wg 信封: base64(secureNo 2字节大端 + AES-128-CBC(key=iv, PKCS7(JSON)))
+        # secureNo 14100 -> key e21247a68938d36f (公开协议常量)
+        raw = obj.encode() if isinstance(obj, str) else json.dumps(obj).encode()
+        pad = 16 - len(raw) % 16
+        raw += bytes([pad]) * pad
+        key = b"e21247a68938d36f"
+        enc = cls._aes128_cbc_encrypt(key, key, raw)
+        return base64.b64encode((14100).to_bytes(2, "big") + enc).decode()
+
+    def _magnet_115(self, uri, cookie, _name="115"):
+        hdr = {"Origin": "https://115.com",
+               "X-Requested-With": "XMLHttpRequest"}
+        _, space = self._drive_req(
+            "GET", "https://115.com/?ct=offline&ac=space&_=%d" % (time.time()*1000),
+            cookie, referer="https://115.com/?cid=0&offset=0&mode=wangpan",
+            extra=hdr)
+        d = space.get("data") if isinstance(space.get("data"), dict) else {}
+        sign = str(space.get("sign") or d.get("sign") or "")
+        tm = str(space.get("time") or d.get("time") or "")
+        if not sign:
+            err = space.get("error_msg") or space.get("errno") or str(space)[:120]
+            return {"msg": "115 取离线 sign 失败 (%s); errno 99=登录失效需在映匣重登 115, 911=需网页过验证" % err}
+        uid = ""
+        m = re.search(r"UID=(\d+)", cookie or "")
+        if m:
+            uid = m.group(1)
+        if not uid:
+            _, up = self._drive_req("GET", "https://proapi.115.com/app/uploadinfo",
+                                    cookie, referer="https://115.com/", extra=hdr)
+            uid = str(up.get("user_id") or (up.get("data") or {}).get("user_id") or "")
+        _, added = self._drive_req(
+            "POST", "https://115.com/web/lixian/?ct=lixian&ac=add_task_url", cookie,
+            data={"url": uri, "wp_path_id": "0", "uid": uid, "sign": sign, "time": tm},
+            referer="https://115.com/?cid=0&offset=0&mode=wangpan", extra=hdr)
+        info_hash = str(added.get("info_hash") or "").lower()
+        for r in (added.get("result") or []):
+            info_hash = info_hash or str(r.get("info_hash") or "").lower()
+        if not added.get("state") and not info_hash:
+            err = str(added.get("error_msg") or added.get("errno") or added)[:160]
+            if re.search(r"space|容量|空间|quota", err, re.I):
+                err = "115 容量不足或离线空间已满: " + err
+            return {"msg": "115 离线添加失败: " + err}
+        deadline = time.time() + 12
+        while True:
+            _, lst = self._drive_req(
+                "POST", "https://115.com/web/lixian/?ct=lixian&ac=task_lists", cookie,
+                data={"page": "1", "uid": uid, "sign": sign, "time": tm},
+                referer="https://115.com/?cid=0&offset=0&mode=wangpan", extra=hdr)
+            task = None
+            for t in (lst.get("tasks") or []):
+                if info_hash and str(t.get("info_hash") or "").lower() == info_hash:
+                    task = t
+                    break
+            if task is not None:
+                status = int(task.get("status") or 0)
+                if status == 2 or float(task.get("percentDone") or 0) >= 100:
+                    return self._115_direct(task, cookie)
+                if status in (-1, 3):
+                    return {"msg": "115 离线失败 (无源/被屏蔽), 换一条磁力试"}
+                if time.time() >= deadline:
+                    return {"pending": True,
+                            "msg": "115 离线下载中, 进度 %s%%。关掉弹窗, 过一会再点同一集查看进度/续播"
+                                   % task.get("percentDone", "?")}
+            elif time.time() >= deadline:
+                return {"pending": True, "msg": "已推到 115 离线 (任务列表未匹配到该磁力)。关掉弹窗, 过一会再点同一集查看进度"}
+            time.sleep(3)
+
+    def _115_direct(self, task, cookie):
+        file_id = str(task.get("file_id") or "")
+        pick = str(task.get("pick_code") or "")
+        if not pick and file_id:
+            _, lst = self._drive_req(
+                "GET", "https://webapi.115.com/files?aid=1&cid=" + file_id +
+                "&offset=0&limit=100&show_dir=1", cookie, referer="https://115.com/")
+            vids = [f for f in (lst.get("data") or [])
+                    if str(f.get("ico") or "").lower() in
+                    ("mp4", "mkv", "avi", "mov", "wmv", "ts", "m4v")]
+            vids.sort(key=lambda f: -int(f.get("s") or 0))
+            if vids:
+                pick = str(vids[0].get("pc") or "")
+        if not pick:
+            return {"msg": "115 离线完成但没找到视频文件 pick_code"}
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+        _, down = self._drive_req(
+            "POST", "https://proapi.115.com/app/chrome/downurl", cookie,
+            data={"pick_code": pick}, ua=ua, referer="https://115.com/")
+        node = ((down.get("data") or {}).get(pick) or {})
+        url = ((node.get("url") or {}).get("url") if isinstance(node.get("url"), dict)
+               else node.get("url")) or ""
+        if not url:
+            return {"msg": "115 取直链失败: " + str(down)[:120]}
+        return {"url": url, "header": {"User-Agent": ua, "Referer": "https://115.com/"}}
+
+    def _magnet_quark_uc(self, uri, cookie, name):
+        if name == "UC":
+            # UC 无已验证的网页磁力离线接口 (夸克 wg 协议不可套用), 不再猜路径
+            return {"msg": "UC 暂不支持网页磁力离线 (无公开接口), 已跳过"}
+        api = "https://drive.quark.cn/1/clouddrive"
+        referer = "https://pan.quark.cn/"
+        wg_hdr = {"Origin": "https://pan.quark.cn",
+                  "Content-Type": "application/json",
+                  "X-U-Content-Encoding": "wg"}
+        # 1) parse 解析磁力
+        token, files, last = "", [], ""
+        for _ in range(3):
+            code, resp = self._drive_req(
+                "POST", api + "/offline/download/parse?pr=ucpro&fr=pc&api_ver=2",
+                cookie, raw=self._wg_encode({
+                    "url": uri, "parse_mode": 0, "entry": "download",
+                    "auto_download": False, "cookie": "", "referer": "",
+                    "page_url": "", "req_info": {"method": "", "body": "",
+                    "is_multipart": False}, "conflict_mode": 4,
+                    "support_v2_play": True}),
+                referer=referer, extra=wg_hdr)
+            data = resp.get("data") or {}
+            token = str(data.get("token") or "")
+            files = data.get("files") or []
+            last = "%s code=%s %s" % (code, resp.get("code"),
+                                      str(resp.get("message") or "")[:60])
+            if token and data.get("finished", True):
+                break
+            if not token:
+                break
+            time.sleep(2)
+        if not token:
+            return {"msg": "夸克离线解析失败 (%s); 31001=登录失效需重登夸克, 32005=离线配额超限" % last}
+        selected = []
+        for f in files:
+            for part in str(f.get("file_no", "")).split(","):
+                if part.strip().isdigit():
+                    selected.append(int(part))
+        # 2) 落盘目录 fid
+        _, sp = self._drive_req(
+            "POST", api + "/file/system_path?pr=ucpro&fr=pc", cookie,
+            json_body={"scene": "offline_bt", "init": True},
+            referer=referer, extra={"Origin": "https://pan.quark.cn"})
+        pdir = str((sp.get("data") or {}).get("fid") or
+                   (sp.get("data") or {}).get("dir_fid") or "0")
+        # 3) submit 创建任务
+        code, resp = self._drive_req(
+            "POST", api + "/offline/download/submit?pr=ucpro&fr=pc&api_ver=2",
+            cookie, raw=self._wg_encode({
+                "token": token, "entry": "download", "parse_mode": 0,
+                "pdir_fid": pdir, "auto_select": False,
+                "selected_files": selected}),
+            referer=referer, extra=wg_hdr)
+        data = resp.get("data") or {}
+        task_id = str(data.get("task_id") or "")
+        if not task_id:
+            return {"msg": "夸克离线提交失败 (%s code=%s %s); 32003=空间不足, 32007=任务重复"
+                           % (code, resp.get("code"), str(resp.get("message") or "")[:60])}
+        # 4) 轮询 (submit 后立刻查一次, status=3 是假成功)
+        deadline = time.time() + 12
+        while True:
+            _, resp = self._drive_req(
+                "GET", api + "/task?pr=ucpro&fr=pc&task_id=" + task_id,
+                cookie, referer=referer, extra={"Origin": "https://pan.quark.cn"})
+            data = resp.get("data") or {}
+            status = int(data.get("status") or 0)
+            if status == 2:
+                break
+            if status in (3, 4):
+                return {"msg": "夸克离线失败 (status=%s, 无源/被屏蔽), 换一条磁力试" % status}
+            if time.time() >= deadline:
+                return {"pending": True,
+                        "msg": "夸克离线下载中, 进度 %s%%。关掉弹窗, 过一会再点同一集查看进度/续播"
+                               % (int(data.get("progress") or 0) // 10)}
+            time.sleep(3)
+        lst = ((data.get("offdl_result") or {}).get("list") or [])
+        vids = [f for f in lst if re.search(r"\.(mp4|mkv|avi|mov|wmv|ts|m4v)$",
+                                            str(f.get("file_name") or ""), re.I)]
+        vids.sort(key=lambda f: -int(f.get("size") or 0))
+        if not vids:
+            return {"msg": "夸克离线完成但没找到视频文件"}
+        fid = str(vids[0].get("fid") or "")
+        _, down = self._drive_req(
+            "POST", api + "/file/download?pr=ucpro&fr=pc", cookie,
+            json_body={"fids": [fid], "support_error_code": ["41060"]},
+            referer=referer, extra={"Origin": "https://pan.quark.cn"})
+        arr = down.get("data") or []
+        url = (arr[0].get("download_url") or "") if arr else ""
+        if not url:
+            return {"msg": "夸克取直链失败: " + str(down)[:120]}
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "Chrome/124.0 Safari/537.36 quark-cloud-drive/3.20.0")
+        return {"url": url, "header": {"Referer": referer, "Cookie": cookie,
+                                       "User-Agent": ua}}
+
+    def _magnet_baidu(self, uri, cookie, _name="百度"):
+        # 两步: query_magnetinfo 解析 -> add_task 带 selected_idx; 参数分
+        # query (bdstoken/channel/clienttype/web/app_id) 与 body 两处
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "Chrome/124.0 Safari/537.36")
+        referer = "https://pan.baidu.com/disk/home"
+        bdstoken = ""
+        try:
+            import requests
+            r = requests.get(referer, headers={"User-Agent": ua, "Cookie": cookie},
+                             timeout=5)
+            m = re.search(r'"bdstoken"\s*:\s*"([0-9a-f]+)"', r.text or "")
+            bdstoken = m.group(1) if m else ""
+        except Exception:
+            pass
+        api = ("https://pan.baidu.com/rest/2.0/services/cloud_dl"
+               "?bdstoken=%s&channel=chunlei&clienttype=0&web=1&app_id=250528"
+               % bdstoken)
+        # 磁力收敛最小形式 (去 dn/tr, 服务端对附加参数敏感)
+        m = re.search(r"btih:([0-9a-fA-F]{40})", uri)
+        magnet = "magnet:?xt=urn:btih:" + m.group(1) if m else uri
+        _, resp = self._drive_req(
+            "POST", api, cookie, ua=ua, referer=referer,
+            data={"method": "query_magnetinfo", "app_id": "250528",
+                  "source_url": magnet, "save_path": "/", "type": "4"})
+        info = resp.get("magnet_info") or []
+        if not info:
+            err = str(resp.get("error_msg") or resp.get("error_code") or resp)[:80]
+            return {"msg": "百度离线解析失败 (%s); -19=需验证码请网页端操作" % err}
+        selected = ",".join(str(i + 1) for i in range(len(info)))
+        task_id, last = "", ""
+        for save_path in ("/JavDB/", "/"):
+            _, resp = self._drive_req(
+                "POST", api, cookie, ua=ua, referer=referer,
+                data={"method": "add_task", "app_id": "250528", "file_sha1": "",
+                      "save_path": save_path, "selected_idx": selected,
+                      "task_from": "1", "t": str(int(time.time() * 1000)),
+                      "source_url": magnet, "type": "4"})
+            task_id = str(resp.get("task_id") or "")
+            last = str(resp.get("error_msg") or resp.get("error_code") or "")[:60]
+            if task_id:
+                break
+        if not task_id:
+            return {"msg": "百度离线添加失败 (%s)" % last}
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            _, resp = self._drive_req(
+                "POST", api, cookie, ua=ua, referer=referer,
+                data={"method": "query_task", "app_id": "250528",
+                      "task_ids": task_id, "op_type": "1"})
+            tinfo = ((resp.get("task_info") or {}).get(task_id) or {})
+            if str(tinfo.get("status")) == "0":
+                break
+            if str(tinfo.get("status")) in ("-1", "5"):
+                return {"msg": "百度离线失败 (无源/被屏蔽), 换一条磁力试"}
+            time.sleep(3)
+        else:
+            return {"pending": True, "msg": "已推到百度离线下载中。关掉弹窗, 过一会再点同一集查看进度/续播"}
+        _, lst = self._drive_req(
+            "GET", "https://pan.baidu.com/api/list?dir=/&order=time&desc=1&num=50",
+            cookie, ua=ua, referer=referer)
+        vids = [f for f in (lst.get("list") or [])
+                if not f.get("isdir") and int(f.get("category") or 0) == 1]
+        if not vids:
+            return {"msg": "百度离线完成但根目录没找到视频 (可能在 /JavDB 子目录)"}
+        fs_id = str(vids[0].get("fs_id") or "")
+        _, meta = self._drive_req(
+            "GET", "https://pan.baidu.com/api/filemetas?fsids=[" + fs_id +
+            "]&dlink=1", cookie, ua=ua, referer=referer)
+        arr = meta.get("info") or []
+        url = (arr[0].get("dlink") or "") if arr else ""
+        if not url:
+            return {"msg": "百度取直链失败: " + str(meta)[:120]}
+        return {"url": url, "header": {"User-Agent": "netdisk;11.0.0;android-android;13",
+                                       "Cookie": cookie}}
+
+
+    def _fetch_plain(self, url):
+        # GitHub 目录/源文件: 宿主 net.req 优先 (与 _get_text 同路), 不带 JavDB cookie/Referer
+        headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/vnd.github+json"}
+        net = getattr(self, "net", None)
+        if net is not None:
+            try:
+                r = net.req(url, {"headers": headers, "cookie": True, "timeout": 55000})
+                if isinstance(r, dict):
+                    code = r.get("code") or r.get("status") or 200
+                    text = r.get("content") or ""
+                    if isinstance(text, bytes):
+                        text = text.decode("utf-8", "ignore")
+                    # 403 限流等错误体不能当成功返回, 否则目录解析为空还被缓存
+                    if text and int(code) < 400:
+                        return text
+            except Exception:
+                pass
+        try:
+            import requests
+            resp = requests.get(url, headers=headers, timeout=15)
+            return resp.text if resp.status_code == 200 else ""
+        except Exception:
+            return ""
+
+    def _play_sources(self):
+        if self._play_sources_cache:
+            return [(n, f) for n, f in self._play_sources_cache
+                    if f.lower() not in self._HIDDEN_SOURCES]
+        sources = []  # 只列仓库 py/18/jav 真实文件, 无兜底假线
+        parts = self._github_dir.split("/")
+        owner, repo, sub = parts[0], parts[1], parts[2:]
+        # 首选 jsDelivr 目录接口: api.github.com 未登录限流 60次/时/IP,
+        # VPN 共享出口极易 403 rate limit, 目录读不到 -> 详情无线。
+        try:
+            tree = json.loads(self._fetch_plain(
+                "https://data.jsdelivr.com/v1/packages/gh/%s/%s@main" % (owner, repo)) or "{}")
+            node = tree.get("files") or []
+            for seg in sub:
+                nxt = []
+                for it in node:
+                    if it.get("type") == "directory" and it.get("name") == seg:
+                        nxt = it.get("files") or []
+                        break
+                node = nxt
+                if not node:
+                    break
+            for item in node:
+                name = str(item.get("name") or "")
+                if item.get("type") == "file" and name.endswith(".py") \
+                        and name not in ("javdb_tg.py", "javdb_web.py") \
+                        and name.lower() not in self._HIDDEN_SOURCES:
+                    sources.append((name[:-3], name))
+        except Exception:
+            sources = []
+        if not sources:
+            api = "https://api.github.com/repos/%s/%s/contents/%s" % (owner, repo, "/".join(sub))
+            try:
+                items = json.loads(self._fetch_plain(api) or "[]")
+            except Exception:
+                items = []
+            for item in items if isinstance(items, list) else []:
+                name = str(item.get("name") or "")
+                if name.endswith(".py") and name not in ("javdb_tg.py", "javdb_web.py") \
+                        and name.lower() not in self._HIDDEN_SOURCES:
+                    sources.append((name[:-3], name))
+        if not sources and self._github_dir.endswith("py/18/jav"):
+            names = ("123AV18.py", "18av.py", "AV0118.py",
+                     "AV星球18.py", "AdultAV18.py", "Jable.py", "JavDay.py",
+                     "Javmenu.py", "Javtiful.py", "ONE18.py", "ThisAV18.py", "supjav.py",
+                     "getav18.py", "javrate.py", "missav.py", "sextb.py")
+            return sorted(((n[:-3], n) for n in names), key=lambda x: x[1].lower())
+        sources = [(n, f) for n, f in sources
+                   if f.lower() not in self._HIDDEN_SOURCES]
+        sources.sort(key=lambda x: x[1].lower())
+        if sources:  # 空结果不缓存, 下次详情重试, 避免一次限流永久无线
+            self._play_sources_cache = sources
+        return sources
+
+    def _load_spider(self, fname):
+        if fname in self._spider_cache:
+            return self._spider_cache[fname]
+        with self._load_lock:
+            if fname in self._spider_cache:
+                return self._spider_cache[fname]
+            return self._load_spider_locked(fname)
+
+    def _load_spider_locked(self, fname):
+        import types
+        parts = self._github_dir.split("/")
+        raw = "https://raw.githubusercontent.com/%s/%s/main/%s/%s" % (parts[0], parts[1], "/".join(parts[2:]), fname)
+        code_text = self._fetch_plain(raw)
+        if "class Spider" not in code_text:
+            raise RuntimeError("源文件读取失败: " + fname)
+        mod = types.ModuleType("dyn_" + fname[:-3])
+        exec(compile(code_text, fname, "exec"), mod.__dict__)
+        spider = mod.Spider()
+        # 必须强制共享宿主组件 (同 base.spider loadSpider): 基类 net/local
+        # 是 property, hasattr(spider, "net") 恒真, 旧写法从不共享, 子源
+        # 自建 Net 且无本源 profile 的 cookie jar —— supjav 这类 CF 站
+        # 每次展开都要重新过盾, 易超 25s 展开预算而只回落单线/被截掉,
+        # 独立源里明明能搜到、JavDB 里却进不了优先档。_tvbox_runtime
+        # 一并共享, 子源 getProxyUrl/cloudDrive 才对得上本源会话。
+        runtime = getattr(self, "_tvbox_runtime", None)
+        if runtime is not None:
+            try:
+                spider._tvbox_runtime = runtime
+            except Exception:
+                pass
+        for attr in ("net", "local", "js", "dialog", "siteKey"):
+            try:
+                if hasattr(self, attr):
+                    setattr(spider, attr, getattr(self, attr))
+            except Exception:
+                pass
+        ext_map = {"missav.py": '{"host":"https://missav.media"}', "18av.py": '{"host":"https://mjv015.com"}'}
+        try:
+            spider.init(ext_map.get(fname, "{}"))
+        except Exception:
+            try:
+                spider.init("")
+            except Exception:
+                pass
+        self._spider_cache[fname] = spider
+        return spider
+
+    @staticmethod
+    def _has_ltx(text):
+        return "ltx" in str(text or "").lower()
+
+    @staticmethod
+    def _has_code(text, code):
+        norm = lambda t: re.sub(r"[^a-z0-9]", "", str(t or "").lower())
+        return bool(norm(code)) and norm(code) in norm(text)
+
+    def _source_rank(self, fname, code):
+        """该源对该番号的 LTX 排名: 0 标题含 LTX+番号, 1 LTX 且验到番号, 2 其余/未知。"""
+        key = (fname, str(code or "").upper())
+        priority = getattr(self, "_vod_priority", None) or {}
+        if key in priority:
+            return priority[key]
+        vod = (getattr(self, "_vod_cache", None) or {}).get(key) or {}
+        title = " ".join(str(vod.get(k) or "") for k in ("vod_name", "vod_remarks"))
+        # 只有详情标题可查时最高按 1: rank 0 只给搜索标题 LTX+番号
+        if self._has_ltx(title):
+            return 1
+        return 2
+
+    def _resolve_source_vod(self, fname, code):
+        """通用搜索->详情, 拿到该源对该番号的 vod (含内部线路)。成功才缓存。
+
+        选片顺序: 标题 LTX+番号 > LTX 且详情验到番号 (如 sextb 英文
+        标题只有 [LTX] 无番号) > 标题/ID 含番号 > 详情验到番号 > 首条。
+        同时记 _vod_priority, 供 _expanded_lines 把 LTX 源排到最前。
+        """
+        key = (fname, code.upper())
+        vod_cache = getattr(self, "_vod_cache", None)
+        if vod_cache is None:
+            vod_cache = self._vod_cache = {}
+        if key in vod_cache:
+            return vod_cache[key]
+        spider = self._load_spider(fname)
+        search = spider.searchContent(code, False, "1") or {}
+        items = list(search.get("list") or [])
+
+        def item_rank(it):
+            name = str(it.get("vod_name") or "")
+            if self._has_ltx(name) and self._has_code(name, code):
+                return 0
+            if self._has_ltx(name):
+                return 1
+            if self._has_code(name, code) or self._has_code(it.get("vod_id"), code):
+                return 2
+            return 3
+
+        items = sorted(items, key=item_rank)  # 稳定排序, 同级保持站方原序
+        target = None
+        prefetched = None  # 详情校验时已取到的 vod, 免得再取一次
+
+        def verify(candidates):
+            nonlocal prefetched
+            for item in candidates:
+                try:
+                    d = spider.detailContent([item.get("vod_id")]) or {}
+                    v = (d.get("list") or [{}])[0]
+                    blob = " ".join(str(v.get(k) or "") for k in
+                                    ("vod_name", "vod_content", "vod_class", "vod_remarks"))
+                    if self._has_code(blob, code):
+                        prefetched = v
+                        return item
+                except Exception:
+                    continue
+            return None
+
+        if items and item_rank(items[0]) == 0:
+            target = items[0]
+        if target is None:
+            # LTX 标题不带番号: 先逐条开详情验番号, 验到才算 LTX 版命中
+            target = verify([it for it in items if item_rank(it) == 1][:5])
+        if target is None:
+            target = next((it for it in items if item_rank(it) == 2), None)
+        if target is None and items:
+            target = verify(items[:5]) or items[0]
+        if target is None:
+            return None
+        if prefetched is not None and str(prefetched.get("vod_play_url") or ""):
+            vod = prefetched
+        else:
+            detail = spider.detailContent([target.get("vod_id")]) or {}
+            vod = (detail.get("list") or [{}])[0]
+        if not str(vod.get("vod_play_url") or ""):
+            return None
+        search_title = str(target.get("vod_name") or "")
+        detail_title = " ".join(str(vod.get(k) or "") for k in ("vod_name", "vod_remarks"))
+        if self._has_ltx(search_title) and self._has_code(search_title, code):
+            rank = 0  # 搜索标题直接 LTX+番号, 最优先
+        elif self._has_ltx(search_title) or self._has_ltx(detail_title):
+            # 能走到这里且带 LTX: 要么详情已验到番号, 要么是兜底首条;
+            # 兜底首条也排前无妨——它本就是该源对该番号的默认结果。
+            rank = 1
+        else:
+            rank = 2
+        priority = getattr(self, "_vod_priority", None)
+        if priority is None:
+            priority = self._vod_priority = {}
+        priority[key] = rank
+        vod_cache[key] = vod
+        return vod
+
+    # LTX 之后固定优先的源 (按此序, 找到该番号才占位)
+    _PREFERRED = ("missav.py", "jable.py", "18av.py", "supjav.py", "getav18.py")
+
+    def _preferred_index(self, fname):
+        try:
+            return self._PREFERRED.index(str(fname or "").lower())
+        except ValueError:
+            return len(self._PREFERRED)
+
+    def _record_elapsed(self, key, started):
+        elapsed = getattr(self, "_expand_elapsed", None)
+        if elapsed is None:
+            elapsed = self._expand_elapsed = {}
+        # 只记首次真实展开耗时: 缓存命中接近 0 秒, 覆盖会毁掉速度排序
+        if key not in elapsed:
+            elapsed[key] = max(0.0, time.time() - started)
+
+    def _expand_one(self, name, fname, code):
+        """展开单源内部线路 -> [(线名, 线序号)]; 失败返回 None (调用方回落单线)。"""
+        key = (fname, code.upper())
+        expand_cache = getattr(self, "_expand_cache", None)
+        if expand_cache is None:
+            expand_cache = self._expand_cache = {}
+        if key in expand_cache:
+            return expand_cache[key]
+        lock = getattr(self, "_expand_lock", None)
+        if lock is None:
+            lock = self._expand_lock = threading.Lock()
+            self._expand_inflight = set()
+        with lock:
+            if key in self._expand_inflight:
+                return None
+            self._expand_inflight.add(key)
+        started = time.time()
+        try:
+            return self._expand_one_inner(name, fname, code, key, expand_cache)
+        finally:
+            self._record_elapsed(key, started)
+            with lock:
+                self._expand_inflight.discard(key)
+
+    @staticmethod
+    def _is_preview_label(text):
+        t = str(text or "").lower()
+        return any(m in t for m in ("预览", "预告", "preview", "trailer", "sample"))
+
+    def _flag_is_preview(self, flag, url_group):
+        """单条内部线是否只有预览: 线名标预览, 或线名没标但集名全是
+        预览/音频 (ONE 把预览 MP4 和音频塞在「正片」一条线下就是这种)。"""
+        if self._is_preview_label(flag):
+            return True
+        ep_names = [ep.rsplit("$", 1)[0] if "$" in ep else ep
+                    for ep in str(url_group or "").split("#") if ep.strip()]
+        if not ep_names or not any(self._is_preview_label(n) for n in ep_names):
+            return False
+        return all(self._is_preview_label(n) or "音频" in n or "audio" in n.lower()
+                   for n in ep_names)
+
+    def _line_quality_score(self, fname, flag, url_group=""):
+        """单条内部线的可播画质分 (优先五源多线只留最高分一条)。
+
+        显式分辨率 (线名/集名/播放地址的 numresolution 等) 优先;
+        无标记时 0 分, 同分保持源内原序 —— 原序是源作者排的可播
+        优先序 (如 Jable 快速在稳定前、两者同画质)。预览/音频线
+        直接垫底, 有正片线时永不选中。supjav 线名无分辨率, 按已知
+        画质/可播性给分: VOE 720/1080 稳定转流, TV 1080 但 PNG
+        剥头开销大, ST 直链画质未知, FST 只有 480。
+        """
+        flag = str(flag or "")
+        # 只看首集名: 有些源一条线下挂相关推荐等一串集名, 里面的
+        # 数字会误报画质 (如 Jable 快速线下挂相关影片标题)
+        ep_names = [ep.rsplit("$", 1)[0] if "$" in ep else ep
+                    for ep in str(url_group or "").split("#") if ep.strip()]
+        text = flag + " " + (ep_names[0] if ep_names else "")
+        if self._is_preview_label(text) or "音频" in text \
+                or "audio" in text.lower():
+            return -10000
+        low = text.lower()
+        score = 0
+        for m in re.finditer(r"(2160|1440|1080|720|540|480|360|240)",
+                             low):
+            score = max(score, int(m.group(1)))
+        for m in re.finditer(
+                r"(?:numresolution|resolution|quality)[=/_-]"
+                r"(2160|1440|1080|720|540|480|360|240)", str(url_group or "")):
+            score = max(score, int(m.group(1)))
+        if "4k" in low or "uhd" in low:
+            score = max(score, 2160)
+        elif "2k" in low:
+            score = max(score, 1440)
+        for word, val in (("原画", 1440), ("蓝光", 1440), ("超清", 1080),
+                          ("高清", 720), ("标清", 480), ("流畅", 360),
+                          ("低清", 360)):
+            if word in text:
+                score = max(score, val)
+        if str(fname or "").lower() == "supjav.py":
+            tokens = set(re.split(r"[^A-Za-z]+", flag.upper()))
+            for token, val in (("VOE", 1080), ("TV", 1000),
+                               ("ST", 720), ("FST", 480)):
+                if token in tokens:
+                    score = max(score, val)
+                    break
+        if "备用" in text or "backup" in low:
+            score -= 30
+        return score
+
+    def _collapse_preferred(self, fname, expanded):
+        """优先五源只留一条: 画质分最高者, 同分取源内靠前者。
+
+        _expand_one_inner 已按线名+地址折叠过; 这里再按展示线名
+        折叠一次, 兜住旧缓存/外部注入的多线结果, 保证 cap 分配
+        前优先源恒为单线 (含它同时是 LTX 源的情况)。
+        """
+        if not expanded or len(expanded) <= 1 \
+                or self._preferred_index(fname) >= len(self._PREFERRED):
+            return expanded
+        best = max(range(len(expanded)),
+                   key=lambda i: (self._line_quality_score(
+                       fname, expanded[i][0]), -i))
+        return [expanded[best]]
+
+    def _expand_one_inner(self, name, fname, code, key, expand_cache):
+        try:
+            vod = self._resolve_source_vod(fname, code)
+        except Exception:
+            return None
+        if not vod:
+            return None
+        flags = str(vod.get("vod_play_from") or "").split("$$$")
+        urls = str(vod.get("vod_play_url") or "").split("$$$")
+        count = min(len(flags), len(urls))
+        if count <= 0:
+            return None
+        preview_flags = [self._flag_is_preview(flags[i], urls[i])
+                         for i in range(count)]
+        if count == 1:
+            # 单线原本只显示源名; 只有预览时必须把「预览」标出来,
+            # 否则 JavDB 里看着和正片线没区别 (排序也靠这个标记降档)。
+            if preview_flags[0]:
+                line = flags[0].strip()
+                if not self._is_preview_label(line):
+                    line = "预览（非完整版）"
+                lines = [(name + "·" + line, 0)]
+            else:
+                lines = [(name, 0)]
+        else:
+            lines, seen = [], {}
+            for i in range(count):
+                line = flags[i].strip() or ("线路%d" % (i + 1))
+                if preview_flags[i] and not self._is_preview_label(line):
+                    line = line + "（预览）"
+                label = name + "·" + line
+                if label in seen:
+                    seen[label] += 1
+                    label = label + str(seen[label])
+                else:
+                    seen[label] = 1
+                lines.append((label, i))
+            if self._preferred_index(fname) < len(self._PREFERRED):
+                # 优先五源只留能播的最高画质一条 (序号 i 保留原线号,
+                # 点播 dyn idx 仍对得上); 预览线分垫底, 全预览才留。
+                best = max(range(count), key=lambda i: (
+                    -10000 if preview_flags[i] else
+                    self._line_quality_score(fname, flags[i], urls[i]), -i))
+                lines = [pair for pair in lines if pair[1] == best]
+            else:
+                # 同源正片线在前、预览线沉底 (序号 i 不变, 点播仍对得上)
+                lines.sort(key=lambda pair: preview_flags[pair[1]])
+        expand_cache[key] = lines
+        return lines
+
+    def _expanded_lines(self, sources, code):
+        """详情播放线: 各源内部线路展开为 源·线; 并行+总预算, 超时/失败回落单线。"""
+        sources = [(n, f) for n, f in (sources or [])
+                   if str(f or "").lower() not in self._HIDDEN_SOURCES]
+        def single(name, fname):
+            return [(name, "播放$dyn:%s:%s:0" % (fname, code))]
+        if not code or not sources:
+            ordered = sorted(enumerate(sources),
+                               key=lambda pair: (self._preferred_index(pair[1][1]), pair[0]))
+            return [line for _, (name, fname) in ordered
+                    for line in single(name, fname)][:10]
+        results = {}
+        # 展开调度顺序: 优先五源先跑, 其余保持目录序。旧版按目录字母序
+        # 起线程+信号量排队, 排后的优先源 (如 supjav) 前面慢源 (CF
+        # 过盾可达 55s) 占满 5 个名额时根本轮不到, 25s 预算到点
+        # 只能回落补位, 再被 cap 10 截掉。
+        schedule = [pair[1] for pair in sorted(
+            enumerate(sources),
+            key=lambda pair: (self._preferred_index(pair[1][1]), pair[0]))]
+        # 不用 ThreadPoolExecutor: 映匣宿主给 executor 提交挂了请求所有权,
+        # 详情返回后宿主 drain 会等未完成的 future, 25s 预算形同虚设,
+        # 慢源能把详情拖到一分钟以上。daemon 线程不挂所有权, 超时先回
+        # 单线, 后台跑完进缓存, 下次打开直接展开。
+        try:
+            queue_lock = threading.Lock()
+            queue_pos = [0]
+
+            def worker():
+                while True:
+                    with queue_lock:
+                        if queue_pos[0] >= len(schedule):
+                            return
+                        name, fname = schedule[queue_pos[0]]
+                        queue_pos[0] += 1
+                    started = time.time()
+                    try:
+                        results[(name, fname)] = self._expand_one(name, fname, code)
+                    except Exception:
+                        results[(name, fname)] = None
+                    finally:
+                        # _expand_one 已记真实耗时; 这里兜住被替换/异常路径,
+                        # 且不覆盖缓存命中的原始耗时
+                        self._record_elapsed((fname, code.upper()), started)
+
+            threads = [threading.Thread(target=worker, daemon=True)
+                       for _ in range(min(5, len(schedule)))]
+            for t in threads:
+                t.start()
+            deadline = time.time() + 25
+            for t in threads:
+                t.join(max(0, deadline - time.time()))
+        except Exception:
+            deadline = time.time() + 25
+            for name, fname in schedule:
+                if time.time() > deadline:
+                    break
+                if (name, fname) not in results:
+                    started = time.time()
+                    try:
+                        results[(name, fname)] = self._expand_one(name, fname, code)
+                    finally:
+                        self._record_elapsed((fname, code.upper()), started)
+        # 预算内没返回 = 超时 (未知有无), 与确认没找到 (results 为 None)
+        # 区分: 超时的优先源保留优先位回落单线 (点播时通用搜索重试,
+        # 后台展开完成进缓存后下次直接展开), 不再沉到补位档被截掉。
+        timed_out = {(name, fname) for name, fname in sources
+                     if (name, fname) not in results}
+        # 排序分五档:
+        #  0 LTX 源 (rank 0 标题 LTX+番号在 rank 1 LTX 验到番号之前,
+        #    同 rank 按响应速度);
+        #  1 missav/Jable/18av/supjav/getav18, 按此固定序 —— 找到该番号
+        #    (展开成功) 或展开超时的占位; 确认没找到的不占位, 后面按
+        #    速度补上来;
+        #  2 其余找到的源, 按展开响应速度快->慢;
+        #  3 展开确认只有预览线的源 (线名全带预览标记): 哪怕是 LTX/
+        #    优先源也降到这里, 排在所有正片源之后;
+        #  4 没找到/展开失败/非优先源超时的回落单线, 只作补位
+        #    (优先源在前, 其余按耗时; 超时未返回的耗时未知排最后)。
+        elapsed_map = getattr(self, "_expand_elapsed", None) or {}
+
+        def tier_of(name, fname):
+            expanded = results.get((name, fname))
+            if expanded:
+                if all(self._is_preview_label(label) for label, _ in expanded):
+                    return 3
+                if self._source_rank(fname, code) < 2:
+                    return 0
+                if self._preferred_index(fname) < len(self._PREFERRED):
+                    return 1
+                return 2
+            if (name, fname) in timed_out \
+                    and self._preferred_index(fname) < len(self._PREFERRED):
+                return 1
+            return 4
+
+        def order_key(pair):
+            idx, (name, fname) = pair
+            tier = tier_of(name, fname)
+            pref = self._preferred_index(fname)
+            elapsed = elapsed_map.get((fname, code.upper()), float("inf"))
+            if tier == 0:
+                return (0, self._source_rank(fname, code), elapsed, idx)
+            if tier == 1:
+                return (1, pref, 0, idx)
+            if tier == 2:
+                return (2, elapsed, 0, idx)
+            if tier == 3:
+                return (3, pref, elapsed, idx)
+            return (4, pref, elapsed, idx)
+
+        ordered = [pair[1] for pair in sorted(enumerate(sources), key=order_key)]
+        candidates = {}
+        for name, fname in ordered:
+            expanded = self._collapse_preferred(
+                fname, results.get((name, fname)))
+            if expanded:
+                candidates[(name, fname)] = [
+                    (label, "播放$dyn:%s:%s:%d" % (fname, code, idx))
+                    for label, idx in expanded]
+            else:
+                candidates[(name, fname)] = single(name, fname)
+        # cap 10 名额分配 (旧版按序整源塞入再截断, LTX 源内部线多时
+        # 如 sextb 5 线就把排在后面的优先源整源截掉): 先给 LTX 源
+        # 与优先五源各留首线 (优先源已折叠为单线最高画质), 再填
+        # LTX 内部线 (每源先到 3 线)、其余找到的源首线, 最后其余
+        # 内部线、只有预览的源与回落补位。选中的线仍按 ordered
+        # 源序输出。
+        phases = [
+            lambda tier, i: tier == 0 and i == 0,
+            lambda tier, i: tier == 1 and i == 0,
+            lambda tier, i: tier == 0 and 1 <= i <= 2,
+            lambda tier, i: tier == 2 and i == 0,
+            lambda tier, i: tier == 0 and i >= 3,
+            lambda tier, i: tier == 2 and i >= 1,
+            lambda tier, i: tier == 3 and i == 0,
+            lambda tier, i: tier == 3 and i >= 1,
+            lambda tier, i: tier == 4 and i == 0,
+        ]
+        selected = set()
+        for phase in phases:
+            for name, fname in ordered:
+                if len(selected) >= 10:
+                    break
+                tier = tier_of(name, fname)
+                for i in range(len(candidates[(name, fname)])):
+                    if len(selected) >= 10:
+                        break
+                    if phase(tier, i):
+                        selected.add((name, fname, i))
+            if len(selected) >= 10:
+                break
+        lines = []
+        for name, fname in ordered:
+            for i, line in enumerate(candidates[(name, fname)]):
+                if (name, fname, i) in selected:
+                    lines.append(line)
+        return lines[:10]
+    def _play_dynamic(self, fname, code, idx=0):
+        known = {"missav.py": self._play_missav, "Jable.py": self._play_jable, "18av.py": self._play_av18}
+        # 已知源单线且未展开缓存时直连, 不必先通用搜索
+        if fname in known and idx == 0 and (fname, code.upper()) not in getattr(self, "_vod_cache", {}):
+            return known[fname](code)
+        try:
+            spider = self._load_spider(fname)
+            vod = self._resolve_source_vod(fname, code)
+            if not vod:
+                if fname in known:
+                    return known[fname](code)
+                return {"parse": 0, "url": "", "header": {}, "msg": fname + " 未找到该番号"}
+            flags = str(vod.get("vod_play_from") or "").split("$$$")
+            urls = str(vod.get("vod_play_url") or "").split("$$$")
+            idx = min(max(idx, 0), min(len(flags), len(urls)) - 1)
+            first_ep = urls[idx].split("#")[0]
+            ep_id = first_ep.rsplit("$", 1)[-1] if "$" in first_ep else first_ep
+            result = spider.playerContent(flags[idx], ep_id, [])
+            if isinstance(result, dict) and result.get("url"):
+                return result
+            if fname in known and idx == 0:
+                return known[fname](code)
+            return {"parse": 0, "url": "", "header": {}, "msg": fname + " 未取到播放地址"}
+        except Exception as e:
+            if fname in known and idx == 0:
+                return known[fname](code)
+            return {"parse": 0, "url": "", "header": {}, "msg": fname + " 播放失败: %s" % e}
+
+    def _play_missav(self, code):
+        code = code.strip().lower()
+        for host in ("https://missav.media", "https://missav.fans", "https://missav.ws"):
+            try:
+                for slug in (code, code + "-uncensored-leak", code + "-chinese-subtitle"):
+                    detail, _ = self._get_text(host + "/cn/" + slug)
+                    pm = re.search(r"eval\(function\(p,a,c,k,e,d\)\{(.*?)\}\('(.*?)',\s*(\d+),\s*(\d+),\s*'(.*?)'\.split\('\|'\)", detail, re.S)
+                    if pm:
+                        dec = _unpack_packer(pm.group(2), int(pm.group(3)), int(pm.group(4)), pm.group(5).split('|')).replace(chr(92)+chr(39), chr(39))
+                        sm = re.search(r"source1280\s*=\s*['\"]([^'\"]+)['\"]", dec) or re.search(r"source\s*=\s*['\"]([^'\"]+)['\"]", dec)
+                        if sm and 'sample' not in sm.group(1):
+                            return {"parse": 0, "url": sm.group(1), "header": {"Referer": host + "/"}}
+                    mm = re.search(r'hls\.loadSource\(["\']https?://[^/]+/([a-f0-9-]{36})/playlist\.m3u8["\']\)', detail) or re.search(r'https?://(?:[a-z0-9-]+\.)?(?:surrit\.com|sixyik\.com)/([a-f0-9-]{36})/(?:playlist\.m3u8)?', detail)
+                    if mm:
+                        return {"parse": 0, "url": "https://surrit.com/%s/playlist.m3u8" % mm.group(1), "header": {"Referer": host + "/"}}
+                html_text, _ = self._get_text(host + "/cn/search/" + urllib.parse.quote(code))
+                m = re.search(r'href="[^"]*/cn/([a-z0-9-]+)"[^>]*>[^<]*' , html_text)
+                links = re.findall(r'href="((?:https?://[^"]+)?/cn/[a-z0-9-]+)"', html_text)
+                target = ""
+                for link in links:
+                    if code.replace("-", "") in link.replace("-", ""):
+                        target = link
+                        break
+                if not target and links:
+                    continue
+                if target.startswith("/"):
+                    target = host + target
+                detail, _ = self._get_text(target)
+                mm = re.search(r'hls\.loadSource\(["\']https?://[^/]+/([a-f0-9-]{36})/playlist\.m3u8["\']\)', detail) or re.search(r'https?://(?:[a-z0-9-]+\.)?(?:surrit\.com|sixyik\.com)/([a-f0-9-]{36})/(?:playlist\.m3u8)?', detail)
+                if mm:
+                    return {"parse": 0, "url": "https://surrit.com/%s/playlist.m3u8" % mm.group(1), "header": {"Referer": host + "/"}}
+            except Exception:
+                continue
+        return {"parse": 0, "url": "", "header": {}, "msg": "MissAV 未找到该番号"}
+
+    def _play_jable(self, code):
+        code = code.strip()
+        for host in ("https://jable.sbs", "https://91jable.sbs", "https://jable01.net"):
+            try:
+                html_text, _ = self._get_text(host + "/search/" + urllib.parse.quote(code) + "/")
+                target = ""
+                for link in re.findall(r'href="([^"]+/videos/[^"]+/)"', html_text):
+                    if code.lower().replace("-", "") in link.lower().replace("-", ""):
+                        target = link
+                        break
+                if not target:
+                    continue
+                if target.startswith("/"):
+                    target = host + target
+                detail, _ = self._get_text(target)
+                m = re.search(r"hlsUrl\s*=\s*['\"](https?://[^'\"]+\.m3u8[^'\"]*)['\"]", detail)
+                if m:
+                    return {"parse": 0, "url": m.group(1), "header": {"Referer": host + "/"}}
+            except Exception:
+                continue
+        return {"parse": 0, "url": "", "header": {}, "msg": "Jable 未找到该番号"}
+
+    def _play_av18(self, code):
+        host = "https://mjv015.com"
+        cookie = "YES_Eighteen=IamOverEighteenYearsOld"
+        try:
+            html_text, _ = self._get_text(host + "/zh/chinese_search/all/" + urllib.parse.quote(code) + "/1.html", cookie)
+            links = re.findall(r'href="([^"]+\.html)"', html_text)
+            target = ""
+            for link in links:
+                if code.lower().replace("-", "") in link.lower().replace("-", ""):
+                    target = link
+                    break
+            if not target:
+                return {"parse": 0, "url": "", "header": {}, "msg": "18AV 未找到该番号"}
+            if target.startswith("/"):
+                target = host + target
+            elif not target.startswith("http"):
+                target = host + "/" + target
+            detail, _ = self._get_text(target, cookie)
+            m = re.search(r"mvarr\['[^']+'\]=\[\['[^']*','([^']+)','[^']*','([^']*)'", detail)
+            if not m:
+                return {"parse": 0, "url": "", "header": {}, "msg": "18AV 详情无播放线路"}
+            decoded = self._decode_mvarr_id(m.group(1), detail)
+            play_url = urllib.parse.urljoin(target, m.group(2) + decoded)
+            play_html, _ = self._get_text(play_url, cookie)
+            mm = re.search(r'https?://[^"\' ]+\.m3u8[^"\' ]*', play_html)
+            if mm:
+                return {"parse": 0, "url": mm.group(0), "header": {"Referer": host + "/"}}
+            return {"parse": 1, "url": play_url, "header": {"Referer": host + "/"}}
+        except Exception as e:
+            return {"parse": 0, "url": "", "header": {}, "msg": "18AV 读取失败: %s" % e}
+
+    @staticmethod
+    def _aes_cbc_decrypt(data, key, iv):
+        """纯 Python AES-CBC 解密（128/192/256），带 PKCS7 去填充。"""
+
+        def gf_mul(a, b):
+            result = 0
+            while b:
+                if b & 1:
+                    result ^= a
+                a = ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+                b >>= 1
+            return result
+
+        def gf_pow(a, power):
+            result = 1
+            while power:
+                if power & 1:
+                    result = gf_mul(result, a)
+                a = gf_mul(a, a)
+                power >>= 1
+            return result
+
+        sbox = []
+        for i in range(256):
+            inv = 0 if i == 0 else gf_pow(i, 254)
+            s = inv
+            for shift in (1, 2, 3, 4):
+                s ^= ((inv << shift) | (inv >> (8 - shift))) & 0xFF
+            sbox.append((s ^ 0x63) & 0xFF)
+        inv_sbox = [0] * 256
+        for i, value in enumerate(sbox):
+            inv_sbox[value] = i
+        rcon = [1]
+        for _ in range(14):
+            rcon.append(gf_mul(rcon[-1], 2))
+        nk = len(key) // 4
+        nr = nk + 6
+        words = [list(key[i : i + 4]) for i in range(0, len(key), 4)]
+        for i in range(nk, 4 * (nr + 1)):
+            temp = list(words[i - 1])
+            if i % nk == 0:
+                temp = temp[1:] + temp[:1]
+                temp = [sbox[b] for b in temp]
+                temp[0] ^= rcon[i // nk - 1]
+            elif nk > 6 and i % nk == 4:
+                temp = [sbox[b] for b in temp]
+            words.append([words[i - nk][j] ^ temp[j] for j in range(4)])
+        # round_keys[r] 按列优先展开，与 state 的列优先布局一致
+        round_keys = []
+        for r in range(nr + 1):
+            rk = [0] * 16
+            for c in range(4):
+                for row in range(4):
+                    rk[c * 4 + row] = words[4 * r + c][row]
+            round_keys.append(rk)
+
+        def decrypt_block(block):
+            state = [block[i] ^ round_keys[nr][i] for i in range(16)]
+            for rnd in range(nr - 1, 0, -1):
+                state = [inv_sbox[b] for b in state]
+                # InvShiftRows：state[c*4+row]，第 row 行右移 row 列
+                state = [
+                    state[((c - row) % 4) * 4 + row]
+                    for c in range(4)
+                    for row in range(4)
+                ]
+                state = [state[i] ^ round_keys[rnd][i] for i in range(16)]
+                mixed = [0] * 16
+                for c in range(4):
+                    col = state[c * 4 : c * 4 + 4]
+                    mixed[c * 4 + 0] = (
+                        gf_mul(col[0], 14)
+                        ^ gf_mul(col[1], 11)
+                        ^ gf_mul(col[2], 13)
+                        ^ gf_mul(col[3], 9)
+                    )
+                    mixed[c * 4 + 1] = (
+                        gf_mul(col[0], 9)
+                        ^ gf_mul(col[1], 14)
+                        ^ gf_mul(col[2], 11)
+                        ^ gf_mul(col[3], 13)
+                    )
+                    mixed[c * 4 + 2] = (
+                        gf_mul(col[0], 13)
+                        ^ gf_mul(col[1], 9)
+                        ^ gf_mul(col[2], 14)
+                        ^ gf_mul(col[3], 11)
+                    )
+                    mixed[c * 4 + 3] = (
+                        gf_mul(col[0], 11)
+                        ^ gf_mul(col[1], 13)
+                        ^ gf_mul(col[2], 9)
+                        ^ gf_mul(col[3], 14)
+                    )
+                state = mixed
+            state = [inv_sbox[b] for b in state]
+            state = [
+                state[((c - row) % 4) * 4 + row]
+                for c in range(4)
+                for row in range(4)
+            ]
+            return bytes(state[i] ^ round_keys[0][i] for i in range(16))
+
+        plain = b""
+        previous = iv
+        for offset in range(0, len(data) - 15, 16):
+            block = data[offset : offset + 16]
+            decrypted = decrypt_block(block)
+            plain += bytes(decrypted[i] ^ previous[i] for i in range(16))
+            previous = block
+        if plain:
+            pad = plain[-1]
+            if 1 <= pad <= 16 and plain[-pad:] == bytes([pad]) * pad:
+                plain = plain[:-pad]
+        return plain
+
+    @classmethod
+
+    @classmethod
+    def _decode_mvarr_id(cls, encoded, html_text):
+        text = html_text or ""
+        def global_int(name, default):
+            m = re.search(r"\b%s\s*=\s*0*(\d+)\s*;" % name, text)
+            return int(m.group(1)) if m else default
+        def global_str(name, default):
+            m = re.search(r"\b%s\s*=\s*'([^']+)'" % name, text)
+            return m.group(1) if m else default
+        radix = global_int("hcdeedg252", 2)
+        xor_value = global_int("hadeedg252", 13)
+        key = global_str("argdeqweqweqwe", "ace1d36a9034bdfa").encode()
+        iv = global_str("hdddedg252", "c990f3915245acfc").encode()
+        if radix > 25:
+            radix = radix % 25
+        if radix < 2:
+            radix = 21
+        separator = chr(radix + 97)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        chars = []
+        for group in encoded.split(separator):
+            if not group:
+                continue
+            value = 0
+            bad = False
+            for ch in group:
+                idx = digits.find(ch)
+                if idx < 0 or idx >= radix:
+                    bad = True
+                    break
+                value = value * radix + idx
+            if not bad:
+                chars.append(chr((value ^ xor_value) & 0xFF))
+        cipher_b64 = urllib.parse.unquote("".join(chars))
+        cipher = base64.b64decode(cipher_b64 + "=" * (-len(cipher_b64) % 4))
+        return cls._aes_cbc_decrypt(cipher, key, iv).decode("utf-8", "ignore")
+
