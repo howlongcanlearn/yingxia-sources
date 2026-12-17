@@ -1062,6 +1062,10 @@ class Spider(_BaseSpider):
             referer=referer, extra={"Origin": "https://pan.quark.cn"})
         pdir = str((sp.get("data") or {}).get("fid") or
                    (sp.get("data") or {}).get("dir_fid") or "0")
+        # 2b) 已离线过就复用, 不重复 submit 撞 32005 配额
+        exist = self._quark_find_existing(uri, files, cookie)
+        if exist:
+            return self._quark_play(exist, cookie)
         # 3) submit 创建任务
         code, resp = self._drive_req(
             "POST", api + "/offline/download/submit?pr=ucpro&fr=pc&api_ver=2",
@@ -1073,7 +1077,11 @@ class Spider(_BaseSpider):
         data = resp.get("data") or {}
         task_id = str(data.get("task_id") or "")
         if not task_id:
-            return {"msg": "夸克离线提交失败 (%s code=%s %s); 32003=空间不足, 32007=任务重复"
+            # 32005 配额/32007 重复时文件可能已在盘里, 再搜一次复用
+            exist = self._quark_find_existing(uri, files, cookie)
+            if exist:
+                return self._quark_play(exist, cookie)
+            return {"msg": "夸克离线提交失败 (%s code=%s %s); 32003=空间不足, 32005=离线次数配额超限, 32007=任务重复"
                            % (code, resp.get("code"), str(resp.get("message") or "")[:60])}
         # 4) 轮询 (submit 后立刻查一次, status=3 是假成功)
         deadline = time.time() + 12
@@ -1098,7 +1106,62 @@ class Spider(_BaseSpider):
         vids.sort(key=lambda f: -int(f.get("size") or 0))
         if not vids:
             return {"msg": "夸克离线完成但没找到视频文件"}
-        fid = str(vids[0].get("fid") or "")
+        return self._quark_play(str(vids[0].get("fid") or ""), cookie)
+
+    def _quark_find_existing(self, uri, files, cookie):
+        # 提交前先搜盘里已有文件复用: 重复 submit 撞 32005 离线次数配额,
+        # 已离线成功的文件直接转码播, 不再消耗配额 (真机实证)
+        referer = "https://pan.quark.cn/"
+        targets = []
+        for f in (files or []):
+            nm = str(f.get("file_name") or f.get("name") or "")
+            if nm and re.search(r"\.(mp4|mkv|avi|mov|wmv|ts|m4v)$", nm, re.I):
+                targets.append((nm, int(f.get("size") or f.get("file_size") or 0)))
+        targets.sort(key=lambda x: -x[1])
+        if not targets:
+            m = re.search(r"[?&]dn=([^&]+)", uri or "")
+            if m:
+                from urllib.parse import unquote
+                dn = unquote(m.group(1)).strip()
+                if dn:
+                    targets.append((dn, 0))
+        if not targets:
+            return ""
+        name, size = targets[0]
+        code_m = re.search(r"[A-Za-z]{2,6}-\d{2,5}", name)
+        keywords = [name]
+        if code_m and code_m.group(0) not in keywords:
+            keywords.append(code_m.group(0))
+        from urllib.parse import quote
+        for kw in keywords:
+            _, resp = self._drive_req(
+                "GET", "https://drive-pc.quark.cn/1/clouddrive/file/search"
+                       "?pr=ucpro&fr=pc&uc_param_str=&q=" + quote(kw) +
+                       "&_page=1&_size=50&_fetch_total=1"
+                       "&_sort=file_type:desc,updated_at:desc&_is_hl=1",
+                cookie, referer=referer, extra={"Origin": "https://pan.quark.cn"})
+            lst = ((resp.get("data") or {}).get("list") or [])
+            exact, coded = "", ""
+            for f in lst:
+                if f.get("dir"):
+                    continue
+                fn = re.sub(r"</?em>", "", str(f.get("file_name") or ""))
+                if not re.search(r"\.(mp4|mkv|avi|mov|wmv|ts|m4v)$", fn, re.I):
+                    continue
+                fsize = int(f.get("size") or 0)
+                size_ok = (not size) or (fsize and abs(fsize - size) <= max(1024*1024, size // 100))
+                if fn.lower() == name.lower() and size_ok:
+                    exact = str(f.get("fid") or "")
+                    break
+                if code_m and code_m.group(0).lower() in fn.lower() and size and size_ok and not coded:
+                    coded = str(f.get("fid") or "")
+            if exact or coded:
+                return exact or coded
+        return ""
+
+    def _quark_play(self, fid, cookie):
+        api = "https://drive.quark.cn/1/clouddrive"
+        referer = "https://pan.quark.cn/"
         ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "Chrome/124.0 Safari/537.36 quark-cloud-drive/3.20.0")
         hdr = {"Referer": referer, "Cookie": cookie, "User-Agent": ua}
@@ -1170,21 +1233,25 @@ class Spider(_BaseSpider):
         if not info:
             err = str(resp.get("error_msg") or resp.get("error_code") or resp)[:80]
             return {"msg": "百度离线解析失败 (%s); -19=需验证码请网页端操作" % err}
-        # selected_idx 空 = 全选 (公开实现); 逐个列 1..n 反报 param error
-        # save_path 必须已存在, /JavDB/ 不存在同样 param error, 只用根目录
+        # add_task param error 真机仍报: 补全公开实现参数 (source_path/
+        # rate_limit/timeout/callback), selected_idx 空/0基/1基 与
+        # save_path 根目录/我的资源 组合试 (限 4 次防超时)
         task_id, last = "", ""
-        for selected in ("", ",".join(str(i + 1) for i in range(len(info)))):
-            for save_path in ("/",):
-                _, resp = self._drive_req(
-                    "POST", api, cookie, ua=ua, referer=referer,
-                    data={"method": "add_task", "app_id": "250528", "file_sha1": "",
-                          "save_path": save_path, "selected_idx": selected,
-                          "task_from": "1", "t": str(int(time.time() * 1000)),
-                          "source_url": magnet, "type": "4"})
-                task_id = str(resp.get("task_id") or "")
-                last = str(resp.get("error_msg") or resp.get("error_code") or "")[:60]
-                if task_id:
-                    break
+        attempts = [("", "/"),
+                    (",".join(str(i) for i in range(len(info))), "/"),
+                    ("", "/我的资源"),
+                    (",".join(str(i + 1) for i in range(len(info))), "/我的资源")]
+        for selected, save_path in attempts:
+            _, resp = self._drive_req(
+                "POST", api, cookie, ua=ua, referer=referer,
+                data={"method": "add_task", "app_id": "250528", "file_sha1": "",
+                      "save_path": save_path, "selected_idx": selected,
+                      "source_path": "", "rate_limit": "0", "timeout": "3600",
+                      "callback": "", "t": str(int(time.time() * 1000)),
+                      "source_url": magnet, "type": "4"})
+            task_id = str(resp.get("task_id") or "")
+            last = "%s %s" % (resp.get("error_code"),
+                              str(resp.get("error_msg") or "")[:60])
             if task_id:
                 break
         if not task_id:
