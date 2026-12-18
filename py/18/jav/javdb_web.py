@@ -14,7 +14,15 @@
 # 展开排序 (ji 2026-12-18 二级分类): 一级 LTX > 破解 > 普通 > 磁力
 # (磁力线不变, 恒在最后); 非磁力每类最多 10 个源, 每源只留最高画质
 # 一条线, 类内先画质高->低、再网站响应速度快->慢, 线名标
-# [LTX·1080p]/[破解·720p]/[普通·画质未知]。分类按该源选中版本的
+# [LTX·1080p]/[破解·720p]/[普通·画质未知]。画质以真实探测为准
+# (ji 2026-12-18: 不要只看线名标记): 展开时对每源至多 3 条非预览
+# 线调子源 playerContent 取真实播放地址, 再探 HLS master 的
+# RESOLUTION/变体清单、DASH Representation、MP4 tkhd、fMP4 init/
+# TS 首分片 H.264 SPS 得实际分辨率; 探不到才回落线名/标题标记并
+# 标「未验」(如 [普通·720p未验]), 无标记仍「画质未知」。探测有
+# 每源总预算 (见 _probe_lines), 结果按 (源,番号,线号) 缓存; 响应
+# 速度只算搜索->详情耗时, 不含探测, 免得探得越认真排得越后。
+# 分类按该源选中版本的
 # 标题/备注/类别判: LTX 标记 > 破解/减码/reducing mosaic/无码流出
 # 等标记 > 普通。选片同序: LTX 版 > 破解版 > 普通版。预览-only
 # 沉普通类末尾并标预览; 没找到/超时回落单线沉普通类末尾补位。
@@ -113,7 +121,9 @@ class Spider(_BaseSpider):
     filterable = True
     # ji 2026-12-17: 18av_t 先不显示 (目录/回落清单/展开三处都过滤,
     # 仓库里删不删文件都不影响; 要恢复删掉这一项即可)
-    _HIDDEN_SOURCES = frozenset(("18av_t.py",))
+    # ji 2026-12-18: ONE 已移出 py/18/jav (在 unwork), 但 jsDelivr 目录
+    # 快照/回落清单仍可能带出 ONE18, 同样隐藏, 不再出现在播放源里
+    _HIDDEN_SOURCES = frozenset(("18av_t.py", "one18.py"))
 
     def getName(self):
         return "JavDB"
@@ -138,7 +148,9 @@ class Spider(_BaseSpider):
         self._vod_cache = {}      # (fname, code) -> 展开/播放共用的源详情 vod
         self._vod_priority = {}   # (fname, code) -> LTX 排名 0=标题LTX+番号 1=LTX验到番号 2=其余
         self._vod_category = {}   # (fname, code) -> 0 LTX 1 破解 2 普通
-        self._line_quality = {}   # (fname, code, 线序号) -> 画质分 (分辨率)
+        self._line_quality = {}   # (fname, code, 线序号) -> (画质分, 已实探, 码率)
+        self._quality_probe_cache = {}  # (fname, code, 线序号) -> (宽, 高, 码率) 实探结果
+        self._expand_started = {}  # (fname, code) -> 展开开始时刻 (速度排序不含探测)
         self._expand_cache = {}   # (fname, code) -> [(线名, 线序号), ...]
         self._expand_elapsed = {} # (fname, code) -> 展开耗时秒 (排序用, 缓存命中不覆盖)
         self._expand_inflight = set()
@@ -1417,9 +1429,11 @@ class Spider(_BaseSpider):
         if not sources and self._github_dir.endswith("py/18/jav"):
             names = ("123AV18.py", "18av.py", "AV0118.py",
                      "AV星球18.py", "AdultAV18.py", "Jable.py", "JavDay.py",
-                     "Javmenu.py", "Javtiful.py", "ONE18.py", "ThisAV18.py", "supjav.py",
+                     "Javmenu.py", "Javtiful.py", "ThisAV18.py", "supjav.py",
                      "getav18.py", "javrate.py", "missav.py", "sextb.py")
-            return sorted(((n[:-3], n) for n in names), key=lambda x: x[1].lower())
+            return sorted(((n[:-3], n) for n in names
+                           if n.lower() not in self._HIDDEN_SOURCES),
+                          key=lambda x: x[1].lower())
         sources = [(n, f) for n, f in sources
                    if f.lower() not in self._HIDDEN_SOURCES]
         sources.sort(key=lambda x: x[1].lower())
@@ -1530,7 +1544,7 @@ class Spider(_BaseSpider):
 
         def item_rank(it):
             name = " ".join(str(it.get(k) or "") for k in
-                            ("vod_name", "vod_remarks", "vod_class"))
+                            ("vod_name", "vod_remarks", "vod_class", "type_name", "vod_tag"))
             cat = self._version_category(name)
             has = self._has_code(name, code) or self._has_code(it.get("vod_id"), code)
             return cat * 2 + (0 if has else 1)
@@ -1546,7 +1560,7 @@ class Spider(_BaseSpider):
                     d = spider.detailContent([item.get("vod_id")]) or {}
                     v = (d.get("list") or [{}])[0]
                     blob = " ".join(str(v.get(k) or "") for k in
-                                    ("vod_name", "vod_content", "vod_class", "vod_remarks"))
+                                    ("vod_name", "vod_content", "vod_class", "vod_remarks", "type_name", "vod_tag"))
                     if self._has_code(blob, code):
                         prefetched = v
                         return item
@@ -1591,7 +1605,10 @@ class Spider(_BaseSpider):
             cat_map = self._vod_category = {}
         cat_map[key] = min(self._version_category(search_title),
                            self._version_category(detail_title),
-                           self._version_category(vod.get("vod_class")))
+                           self._version_category(vod.get("vod_class")),
+                           self._version_category(vod.get("type_name")),
+                           self._version_category(target.get("type_name")),
+                           self._version_category(vod.get("vod_tag")))
         vod_cache[key] = vod
         return vod
 
@@ -1629,6 +1646,10 @@ class Spider(_BaseSpider):
                 return None
             self._expand_inflight.add(key)
         started = time.time()
+        started_map = getattr(self, "_expand_started", None)
+        if started_map is None:
+            started_map = self._expand_started = {}
+        started_map[key] = started
         try:
             return self._expand_one_inner(name, fname, code, key, expand_cache)
         finally:
@@ -1713,6 +1734,505 @@ class Spider(_BaseSpider):
             score -= 30
         return score
 
+    # ---------- 真实画质探测 (ji 2026-12-18) ----------
+    # 线名标记会撒谎/缺失: 展开时调子源 playerContent 拿真实播放
+    # 地址再探分辨率。预算: 每源总 10s、至多 3 条非预览线、单线
+    # 至多 7s (daemon 线程 join 超时先放行, 后台探到仍写缓存/qmap,
+    # 下次打开排序即按实探值)。探不到不编: 回落线名标记标「未验」。
+    _PROBE_SOURCE_BUDGET = 10.0
+    _PROBE_LINE_BUDGET = 7.0
+    _PROBE_MAX_LINES = 3
+
+    @staticmethod
+    def _quality_tier(width, height):
+        """分辨率 -> 画质分: 取短边 (1920x1080/1080x1920 都是 1080)。"""
+        try:
+            w, h = int(width or 0), int(height or 0)
+        except Exception:
+            return 0
+        if w > 0 and h > 0:
+            return min(w, h)
+        return max(w, h)
+
+    def _probe_fetch(self, url, headers, timeout, max_bytes,
+                     range_spec=None, allow_host=False):
+        """限量取播放地址头部: (status, headers小写dict, body, final_url)。
+
+        一律带 Range + 限读, 防 MP4 直链把整片 (数 GB) 拉下来;
+        urllib 失败且 allow_host (清单类小文件) 才回落宿主 net.req,
+        MP4 不走宿主 —— 宿主 buffer 会整文件回传, 服务器忽略 Range
+        时能把详情拖死/耗流量。
+        """
+        timeout = max(0.5, float(timeout or 0))
+        hdrs = {}
+        for k, v in (headers or {}).items():
+            if v:
+                hdrs[str(k)] = str(v)
+        hdrs.setdefault("User-Agent", UA)
+        if range_spec:
+            hdrs["Range"] = range_spec
+        status, resp_headers, body, final_url = 0, {}, b"", url
+        try:
+            import ssl
+            import urllib.request
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            except Exception as e:
+                resp = getattr(e, "fp", None)
+                if resp is None:
+                    raise
+            with resp:
+                status = int(getattr(resp, "status", 0) or resp.getcode() or 0)
+                final_url = resp.geturl() or url
+                info = resp.info()
+                if info:
+                    resp_headers = {str(k).lower(): str(v)
+                                    for k, v in info.items()}
+                body = resp.read(max_bytes) or b""
+            if body and status < 400:
+                return status, resp_headers, body, final_url
+        except Exception:
+            pass
+        if allow_host:
+            net = getattr(self, "net", None)
+            if net is not None:
+                try:
+                    r = net.req(url, {"headers": hdrs, "cookie": True,
+                                      "timeout": int(timeout * 1000),
+                                      "buffer": 3})
+                    if isinstance(r, dict):
+                        code = int(r.get("code") or r.get("status") or 0)
+                        content = r.get("content") or b""
+                        if isinstance(content, str):
+                            content = content.encode("latin1", "ignore")
+                        if content and code < 400:
+                            return code, {}, content[:max_bytes], url
+                except Exception:
+                    pass
+        return status, resp_headers, body, final_url
+
+    @staticmethod
+    def _unwrap_proxy_url(url, headers):
+        """localProxy 地址解包回上游真实地址 (type=m3u8&url=..&ref=..,
+        合并正片 type=merge&urls=<b64 parts> 取首段)。解不出原样返回。"""
+        hdrs = dict(headers or {})
+        try:
+            parts = urllib.parse.urlsplit(str(url or ""))
+            qs = urllib.parse.parse_qs(parts.query)
+            host = (parts.hostname or "").lower()
+            if host not in ("127.0.0.1", "localhost") and "proxy" not in parts.path:
+                return url, hdrs
+            ref = (qs.get("ref") or qs.get("referer") or [""])[0]
+            org = (qs.get("org") or qs.get("origin") or [""])[0]
+            if ref:
+                hdrs.setdefault("Referer", ref)
+            if org:
+                hdrs.setdefault("Origin", org)
+            for key in ("url", "u"):
+                cand = (qs.get(key) or [""])[0]
+                if cand.startswith("http"):
+                    return cand, hdrs
+            enc = (qs.get("urls") or [""])[0]
+            if enc:
+                raw = enc + "=" * (-len(enc) % 4)
+                items = json.loads(base64.urlsafe_b64decode(raw))
+                for it in items or []:
+                    if isinstance(it, dict):
+                        cand = str(it.get("u") or it.get("url") or "")
+                        if it.get("ref"):
+                            hdrs.setdefault("Referer", str(it["ref"]))
+                    else:
+                        cand = str(it or "")
+                    if cand.startswith("http"):
+                        return cand, hdrs
+        except Exception:
+            pass
+        return url, hdrs
+
+    @staticmethod
+    def _sane_dims(w, h):
+        return 16 <= w <= 7680 and 16 <= h <= 4320 and \
+            0.2 <= (w / float(h)) <= 5.0
+
+    @classmethod
+    def _parse_mp4_dims(cls, data):
+        """MP4/MOV/fMP4 init: tkhd 末尾宽高 / avc1 等 sample entry。"""
+        data = bytes(data or b"")
+        best = (0, 0)
+        pos = 0
+        while True:
+            pos = data.find(b"tkhd", pos)
+            if pos < 4:
+                break
+            size = int.from_bytes(data[pos - 4:pos], "big")
+            end = pos - 4 + size
+            if 32 <= size <= len(data) and end <= len(data):
+                w = int.from_bytes(data[end - 8:end - 4], "big") >> 16
+                h = int.from_bytes(data[end - 4:end], "big") >> 16
+                if cls._sane_dims(w, h) and \
+                        cls._quality_tier(w, h) > cls._quality_tier(*best):
+                    best = (w, h)
+            pos += 4
+        if best[0]:
+            return best
+        for tag in (b"avc1", b"hvc1", b"hev1", b"mp4v", b"av01"):
+            pos = 0
+            while True:
+                pos = data.find(tag, pos)
+                if pos < 0 or pos + 36 > len(data):
+                    break
+                w = int.from_bytes(data[pos + 32:pos + 34], "big")
+                h = int.from_bytes(data[pos + 34:pos + 36], "big")
+                if cls._sane_dims(w, h) and \
+                        cls._quality_tier(w, h) > cls._quality_tier(*best):
+                    best = (w, h)
+                pos += 4
+        return best
+
+    @classmethod
+    def _parse_sps_dims(cls, data):
+        """TS/fMP4 分片里找 H.264 SPS (Annex B NAL type 7) 解宽高。"""
+        data = bytes(data or b"")
+        starts = []
+        for m in re.finditer(rb"\x00\x00\x00\x01|\x00\x00\x01", data):
+            starts.append((m.start(), m.end()))
+            if len(starts) > 400:
+                break
+        for idx, (_s, e) in enumerate(starts):
+            if e >= len(data) or (data[e] & 0x1F) != 7:
+                continue
+            end = starts[idx + 1][0] if idx + 1 < len(starts) else min(len(data), e + 256)
+            dims = cls._decode_h264_sps(data[e:end])
+            if dims and cls._sane_dims(*dims):
+                return dims
+        return (0, 0)
+
+    @staticmethod
+    def _decode_h264_sps(nal):
+        try:
+            rbsp = bytearray()
+            i = 1  # 跳 NAL header
+            while i < len(nal):
+                if i + 2 < len(nal) and nal[i:i + 3] == b"\x00\x00\x03":
+                    rbsp += b"\x00\x00"
+                    i += 3
+                else:
+                    rbsp.append(nal[i])
+                    i += 1
+            bits = [0]  # 位指针
+
+            def u(n):
+                val = 0
+                for _ in range(n):
+                    byte = rbsp[bits[0] // 8]
+                    val = (val << 1) | ((byte >> (7 - bits[0] % 8)) & 1)
+                    bits[0] += 1
+                return val
+
+            def ue():
+                zeros = 0
+                while u(1) == 0:
+                    zeros += 1
+                    if zeros > 31:
+                        raise ValueError("ue")
+                return (1 << zeros) - 1 + (u(zeros) if zeros else 0)
+
+            def se():
+                v = ue()
+                return (v + 1) // 2 if v % 2 else -(v // 2)
+
+            profile = u(8)
+            u(8)
+            u(8)
+            ue()  # sps id
+            chroma = 1
+            if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138,
+                           139, 134, 135):
+                chroma = ue()
+                if chroma == 3:
+                    u(1)
+                ue()
+                ue()
+                u(1)
+                if u(1):  # seq_scaling_matrix_present
+                    count = 12 if chroma == 3 else 8
+                    for _ in range(count):
+                        if u(1):
+                            size = 16
+                            last = nxt = 8
+                            for _ in range(size):
+                                if nxt:
+                                    nxt = (last + se() + 256) % 256
+                                last = nxt if nxt else last
+            ue()  # log2_max_frame_num
+            poc = ue()
+            if poc == 0:
+                ue()
+            elif poc == 1:
+                u(1)
+                se()
+                se()
+                for _ in range(ue()):
+                    se()
+            ue()  # max_num_ref_frames
+            u(1)  # gaps
+            width_mbs = ue() + 1
+            height_map = ue() + 1
+            frame_mbs_only = u(1)
+            if not frame_mbs_only:
+                u(1)
+            u(1)  # direct_8x8
+            crop_l = crop_r = crop_t = crop_b = 0
+            if u(1):  # frame_cropping
+                crop_l, crop_r, crop_t, crop_b = ue(), ue(), ue(), ue()
+            if chroma == 0:
+                sub_w, sub_h = 1, 2 - frame_mbs_only
+            elif chroma == 1:
+                sub_w, sub_h = 2, 2 * (2 - frame_mbs_only)
+            elif chroma == 2:
+                sub_w, sub_h = 2, 1 * (2 - frame_mbs_only)
+            else:
+                sub_w, sub_h = 1, 2 - frame_mbs_only
+            width = width_mbs * 16 - (crop_l + crop_r) * sub_w
+            height = (2 - frame_mbs_only) * height_map * 16 - \
+                (crop_t + crop_b) * sub_h
+            return int(width), int(height)
+        except Exception:
+            return None
+
+    def _probe_hls(self, text, base_url, headers, deadline, depth=0):
+        """HLS 清单 -> (宽, 高, 码率, 已实探) 或 None。"""
+        variants = []  # (tier, bw, w, h, uri)
+        pending = None
+        segments, map_uri = [], ""
+        for raw in str(text or "").splitlines():
+            line = raw.strip()
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                res = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+                bw = re.search(r"(?:AVERAGE-)?BANDWIDTH=(\d+)", line)
+                pending = (int(res.group(1)) if res else 0,
+                           int(res.group(2)) if res else 0,
+                           int(bw.group(1)) if bw else 0)
+            elif line.startswith("#EXT-X-MAP:"):
+                m = re.search(r'URI="([^"]+)"', line)
+                if m and not map_uri:
+                    map_uri = urllib.parse.urljoin(base_url, m.group(1))
+            elif line and not line.startswith("#"):
+                uri = urllib.parse.urljoin(base_url, line)
+                if pending is not None:
+                    w, h, bw = pending
+                    variants.append((self._quality_tier(w, h), bw, w, h, uri))
+                    pending = None
+                else:
+                    segments.append(uri)
+        if variants:
+            with_res = [v for v in variants if v[0] > 0]
+            if with_res:
+                _t, bw, w, h, _u = max(with_res, key=lambda v: (v[0], v[1]))
+                return w, h, bw, True
+            # master 无 RESOLUTION: 钻最高码率变体清单继续探
+            if depth < 2:
+                _t, bw, _w, _h, uri = max(variants, key=lambda v: v[1])
+                got = self._probe_media_url(uri, headers, deadline, depth + 1)
+                if got:
+                    return got[0], got[1], got[2] or bw, got[3]
+            # 变体 URI 里的分辨率标记 (如 /1080/index.m3u8) 只能算未验
+            marker = 0
+            for _t, _bw, _w, _h, uri in variants:
+                for m in re.finditer(r"(2160|1440|1080|720|540|480|360)",
+                                     uri):
+                    marker = max(marker, int(m.group(1)))
+            if marker:
+                return 0, marker, max(v[1] for v in variants), False
+            return None
+        # 媒体清单: fMP4 init (tkhd) 优先, 否则首分片 SPS
+        for uri, is_init in ((map_uri, True),
+                             (segments[0] if segments else "", False)):
+            if not uri or time.time() >= deadline:
+                continue
+            _st, _hd, body, _fu = self._probe_fetch(
+                uri, headers, min(4.0, deadline - time.time()),
+                512 * 1024, range_spec="bytes=0-524287")
+            if not body:
+                continue
+            dims = self._parse_mp4_dims(body) if is_init else \
+                (self._parse_mp4_dims(body) if body[4:8] == b"ftyp"
+                 else self._parse_sps_dims(body))
+            if dims[0]:
+                return dims[0], dims[1], 0, True
+        return None
+
+    def _probe_media_url(self, url, headers, deadline, depth=0):
+        """真实播放地址 -> (宽, 高, 码率, 已实探) 或 None。"""
+        if depth > 3 or time.time() >= deadline:
+            return None
+        url = str(url or "").strip()
+        # TVBox 个别源 url 带 @Headers={...} 后缀
+        if "@Headers=" in url:
+            url, _sep, tail = url.partition("@Headers=")
+            try:
+                extra = json.loads(urllib.parse.unquote(tail))
+                headers = dict(headers or {}, **extra)
+            except Exception:
+                pass
+        url, headers = self._unwrap_proxy_url(url, headers)
+        if not url.startswith("http"):
+            return None
+        path = urllib.parse.urlsplit(url).path.lower()
+        timeout = min(4.0, max(0.5, deadline - time.time()))
+        if re.search(r"\.(mp4|mov|m4v)$", path):
+            _st, hd, body, _fu = self._probe_fetch(
+                url, headers, timeout, 2 * 1024 * 1024,
+                range_spec="bytes=0-2097151")
+            dims = self._parse_mp4_dims(body)
+            if dims[0]:
+                return dims[0], dims[1], 0, True
+            # moov 在文件尾 (未 faststart): 按总长取尾部再探
+            total = 0
+            m = re.search(r"/(\d+)$", hd.get("content-range", ""))
+            if m:
+                total = int(m.group(1))
+            elif hd.get("content-length", "").isdigit() and _st == 200:
+                total = int(hd["content-length"])
+            if total > 2 * 1024 * 1024 and time.time() < deadline:
+                _st, _hd, tail, _fu = self._probe_fetch(
+                    url, headers, min(4.0, deadline - time.time()),
+                    2 * 1024 * 1024,
+                    range_spec="bytes=%d-%d" % (total - 2 * 1024 * 1024,
+                                                total - 1))
+                dims = self._parse_mp4_dims(tail)
+                if dims[0]:
+                    return dims[0], dims[1], 0, True
+            return None
+        if re.search(r"\.(ts|flv|mkv|webm)$", path):
+            _st, _hd, body, _fu = self._probe_fetch(
+                url, headers, timeout, 512 * 1024,
+                range_spec="bytes=0-524287")
+            dims = self._parse_sps_dims(body) if body else (0, 0)
+            return (dims[0], dims[1], 0, True) if dims[0] else None
+        # 清单类 (m3u8/mpd/txt/无后缀): 小文件, 可回落宿主取
+        _st, _hd, body, final_url = self._probe_fetch(
+            url, headers, timeout, 512 * 1024, allow_host=True)
+        if not body:
+            return None
+        if body[4:8] == b"ftyp":
+            dims = self._parse_mp4_dims(body)
+            return (dims[0], dims[1], 0, True) if dims[0] else None
+        text = body.decode("utf-8", "ignore")
+        if "#EXTM3U" in text:
+            return self._probe_hls(text, final_url, headers, deadline, depth)
+        if "<MPD" in text:
+            best = None
+            for m in re.finditer(r"<Representation\b[^>]*>", text):
+                tag = m.group(0)
+                w = re.search(r'\bwidth="(\d+)"', tag)
+                h = re.search(r'\bheight="(\d+)"', tag)
+                bw = re.search(r'\bbandwidth="(\d+)"', tag)
+                if w and h:
+                    cand = (int(w.group(1)), int(h.group(1)),
+                            int(bw.group(1)) if bw else 0, True)
+                    if best is None or self._quality_tier(cand[0], cand[1]) \
+                            > self._quality_tier(best[0], best[1]):
+                        best = cand
+            return best
+        return None
+
+    def _probe_one_line(self, spider, flag, url_group, deadline):
+        """调子源 playerContent 取首个非预览集真实地址并探测。"""
+        eps = [ep for ep in str(url_group or "").split("#") if ep.strip()]
+        if not eps:
+            return None
+        chosen = eps[0]
+        for ep in eps:
+            name = ep.rsplit("$", 1)[0] if "$" in ep else ep
+            if not self._is_preview_label(name) and "音频" not in name:
+                chosen = ep
+                break
+        ep_id = chosen.rsplit("$", 1)[-1] if "$" in chosen else chosen
+        result = spider.playerContent(flag, ep_id, [])
+        if not isinstance(result, dict):
+            return None
+        url = result.get("url") or result.get("playUrl") or ""
+        if isinstance(url, (list, tuple)):
+            # TVBox 多地址格式 [名, 地址, 名, 地址...] 或纯地址列表
+            cands = [str(u) for u in url if str(u).startswith("http")]
+            url = cands[0] if cands else ""
+        headers = result.get("header") or result.get("headers") or {}
+        if not isinstance(headers, dict):
+            headers = {}
+        url = str(url or "").strip()
+        if not url.startswith("http"):
+            return None
+        if str(result.get("parse")) == "1":
+            # 嗅探页: 抓页找明文媒体地址再探, 找不到诚实放弃
+            _st, _hd, body, _fu = self._probe_fetch(
+                url, headers, min(4.0, max(0.5, deadline - time.time())),
+                256 * 1024, allow_host=True)
+            m = re.search(r"https?://[^\s\"'<>\\]+\.(?:m3u8|mp4|mpd)"
+                          r"[^\s\"'<>\\]*", body.decode("utf-8", "ignore"))
+            if not m:
+                return None
+            headers = dict(headers, Referer=url)
+            url = m.group(0)
+        return self._probe_media_url(url, headers, deadline)
+
+    def _probe_lines(self, fname, code, flags, urls, preview_flags):
+        """每源至多探 3 条非预览线 -> {线序号: (宽,高,码率,已实探)}。"""
+        cache = getattr(self, "_quality_probe_cache", None)
+        if cache is None:
+            cache = self._quality_probe_cache = {}
+        order = sorted(
+            (i for i in range(min(len(flags), len(urls)))
+             if not preview_flags[i]),
+            key=lambda i: (-self._line_quality_score(fname, flags[i], urls[i]), i))
+        probed = {}
+        todo = []
+        for i in order[:self._PROBE_MAX_LINES]:
+            hit = cache.get((fname, code.upper(), i))
+            if hit:
+                probed[i] = hit
+            else:
+                todo.append(i)
+        if not todo:
+            return probed
+        try:
+            spider = self._load_spider(fname)
+        except Exception:
+            return probed
+        deadline = time.time() + self._PROBE_SOURCE_BUDGET
+        for i in todo:
+            remaining = deadline - time.time()
+            if remaining <= 0.5:
+                break
+            box = {}
+
+            def run(idx=i, box=box):
+                try:
+                    got = self._probe_one_line(
+                        spider, flags[idx], urls[idx],
+                        time.time() + self._PROBE_LINE_BUDGET)
+                except Exception:
+                    got = None
+                if got and self._quality_tier(got[0], got[1]) > 0:
+                    box["got"] = got
+                    cache[(fname, code.upper(), idx)] = got
+                    # 后台晚到也更新 qmap: 下次打开按实探值排序/标注
+                    qmap = getattr(self, "_line_quality", None)
+                    if qmap is not None and got[3]:
+                        qmap[(fname, code.upper(), idx)] = (
+                            self._quality_tier(got[0], got[1]), True, got[2])
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            thread.join(min(self._PROBE_LINE_BUDGET, remaining))
+            if box.get("got"):
+                probed[i] = box["got"]
+        return probed
+
     def _collapse_preferred(self, fname, expanded):
         """优先五源只留一条: 画质分最高者, 同分取源内靠前者。
 
@@ -1734,6 +2254,11 @@ class Spider(_BaseSpider):
             return None
         if not vod:
             return None
+        # 响应速度到此为止 (搜索->详情), 后面的画质探测不计入,
+        # 否则探得越认真、类内速度排序越靠后
+        started = (getattr(self, "_expand_started", None) or {}).get(key)
+        if started:
+            self._record_elapsed(key, started)
         flags = str(vod.get("vod_play_from") or "").split("$$$")
         urls = str(vod.get("vod_play_url") or "").split("$$$")
         count = min(len(flags), len(urls))
@@ -1741,6 +2266,24 @@ class Spider(_BaseSpider):
             return None
         preview_flags = [self._flag_is_preview(flags[i], urls[i])
                          for i in range(count)]
+        # 真实画质探测: 至多 3 条非预览线, 探不到回落线名标记 (未验)
+        try:
+            probed = self._probe_lines(fname, code, flags, urls,
+                                       preview_flags)
+        except Exception:
+            probed = {}
+        title_blob = " ".join(str(vod.get(k) or "") for k in
+                              ("vod_name", "vod_remarks"))
+
+        def line_quality(i):
+            """-> (画质分, 已实探, 码率): 实探优先, 否则线名/标题标记。"""
+            got = probed.get(i)
+            if got and self._quality_tier(got[0], got[1]) > 0:
+                return self._quality_tier(got[0], got[1]), bool(got[3]), got[2]
+            score = self._line_quality_score(fname, flags[i], urls[i])
+            if score <= 0:
+                score = self._line_quality_score(fname, title_blob, "")
+            return score, False, 0
         if count == 1:
             # 单线原本只显示源名; 只有预览时必须把「预览」标出来,
             # 否则 JavDB 里看着和正片线没区别 (排序也靠这个标记降档)。
@@ -1765,21 +2308,20 @@ class Spider(_BaseSpider):
                     seen[label] = 1
                 lines.append((label, i))
             # 每源只留最高画质一条 (ji 2026-12-18 每类 10 个源);
-            # 序号 i 保留原线号, 点播 dyn idx 仍对得上; 预览垫底。
-            best = max(range(count), key=lambda i: (
-                -10000 if preview_flags[i] else
-                self._line_quality_score(fname, flags[i], urls[i]), -i))
+            # 画质以实探为准, 同分实探优先、再比码率; 序号 i 保留
+            # 原线号, 点播 dyn idx 仍对得上; 预览垫底。
+            def best_key(i):
+                if preview_flags[i]:
+                    return (-10000, 0, 0, -i)
+                q, verified, bw = line_quality(i)
+                return (q, 1 if verified else 0, bw, -i)
+            best = max(range(count), key=best_key)
             lines = [pair for pair in lines if pair[1] == best]
         qmap = getattr(self, "_line_quality", None)
         if qmap is None:
             qmap = self._line_quality = {}
-        title_blob = " ".join(str(vod.get(k) or "") for k in
-                              ("vod_name", "vod_remarks"))
-        for _label, i in lines:
-            score = self._line_quality_score(fname, flags[i], urls[i])
-            if score <= 0:
-                score = self._line_quality_score(fname, title_blob, "")
-            qmap[(fname, code.upper(), i)] = score
+        for i in range(count):
+            qmap[(fname, code.upper(), i)] = line_quality(i)
         expand_cache[key] = lines
         return lines
 
@@ -1857,9 +2399,15 @@ class Spider(_BaseSpider):
         CAT_NAMES = ("LTX", "破解", "普通")
 
         def quality_of(fname, expanded):
+            """-> (画质分, 已实探, 码率); 兼容旧缓存的纯 int 分。"""
             if not expanded:
-                return 0
-            return qmap.get((fname, code.upper(), expanded[0][1]), 0) or 0
+                return 0, False, 0
+            got = qmap.get((fname, code.upper(), expanded[0][1]))
+            if isinstance(got, (list, tuple)) and got:
+                return (got[0] or 0,
+                        bool(got[1]) if len(got) > 1 else False,
+                        got[2] if len(got) > 2 else 0)
+            return got or 0, False, 0
 
         def classify(name, fname):
             expanded = self._collapse_preferred(
@@ -1883,18 +2431,26 @@ class Spider(_BaseSpider):
                 "elapsed": elapsed_map.get((fname, code.upper()),
                                            float("inf")),
             })
-        entries.sort(key=lambda e: (e["cat"], e["sink"], -e["quality"],
+        # 类内: 真实画质高->低 (同分实探优先), 再响应速度快->慢
+        entries.sort(key=lambda e: (e["cat"], e["sink"], -e["quality"][0],
+                                    0 if e["quality"][1] else 1,
                                     e["elapsed"], e["idx"]))
         lines, per_cat = [], [0, 0, 0]
         for e in entries:
             if per_cat[e["cat"]] >= 10:
                 continue
             per_cat[e["cat"]] += 1
-            q = e["quality"]
-            # 展示档位归一 (supjav TV 内部 1000 分实为 1080, 备用 -30 同理)
-            tier = next((t for t in (2160, 1440, 1080, 720, 540, 480, 360)
-                         if q >= t - 40), 0)
-            qlabel = ("%dp" % tier) if tier else "画质未知"
+            q, verified, _bw = e["quality"]
+            if q > 0 and verified:
+                qlabel = "%dp" % q  # 实探实际短边, 如 1080p/720p
+            elif q > 0:
+                # 未验标记档位归一 (supjav TV 内部 1000 分实为 1080,
+                # 备用 -30 同理), 并标未验与实探区分
+                tier = next((t for t in (2160, 1440, 1080, 720, 540, 480, 360)
+                             if q >= t - 40), q)
+                qlabel = "%dp未验" % tier
+            else:
+                qlabel = "画质未知"
             prefix = "[%s·%s] " % (CAT_NAMES[e["cat"]], qlabel)
             if e["expanded"]:
                 label, line_idx = e["expanded"][0]
