@@ -11,21 +11,14 @@
 # 线路 (源·线, 如 sextb·F4/sextb·SW; 5 线程总预算 25s, 按番号缓存,
 # 展开失败/超时回落该源单线)。已知 missav/Jable/18av 展开失败时
 # 仍走直连, 其余通用搜索->详情->播放 (LTX 优先 + 详情番号验证)。
-# 展开排序: LTX 源 (标题 LTX+番号, 或 LTX 且详情验到番号) 最前;
-# 其后 missav/Jable/18av/supjav/getav18 (找到该番号的才占位, 按此序;
-# ji 2026-12-17: ONE18 撤出优先档换 supjav, ONE 只剩预览仍降档;
-# 展开超时的优先源未知有无, 保留优先位回落单线, 确认没找到的不占位);
-# 其余找到的源按展开响应速度快慢排; 没找到的回落单线只作补位。
-# 例外: 展开后确认只有预览/预告线的源 (如 2026-12-17 起 ONE 游客
-# 只剩预览 MP4) 不进 LTX/优先档, 线名标「预览」并排到所有正片源
-# 之后、回落补位之前 —— 预览不能冒充正片排前面。
+# 展开排序 (ji 2026-12-18 二级分类): 一级 LTX > 破解 > 普通 > 磁力
+# (磁力线不变, 恒在最后); 非磁力每类最多 10 个源, 每源只留最高画质
+# 一条线, 类内先画质高->低、再网站响应速度快->慢, 线名标
+# [LTX·1080p]/[破解·720p]/[普通·画质未知]。分类按该源选中版本的
+# 标题/备注/类别判: LTX 标记 > 破解/减码/reducing mosaic/无码流出
+# 等标记 > 普通。选片同序: LTX 版 > 破解版 > 普通版。预览-only
+# 沉普通类末尾并标预览; 没找到/超时回落单线沉普通类末尾补位。
 # 展开调度优先源先跑 (否则字母序队列里排后的优先源易被慢源饿死超时)。
-# vod_play_from 总线路数上限 10 (内部线逐条计数): 先给 LTX 与优先源
-# 各留首线名额, 再填 LTX 内部线与其余源, 防内部线把优先源挤掉。
-# ji 2026-12-17: 优先五源每源只留一条线 —— 多线时选能播的最高画质
-# (显式分辨率优先; supjav 已知 VOE 720/1080 > TV 1080 重转流 >
-# ST > FST 480; 无画质标记时保持源内原序, 原序即源作者的可播优先序;
-# 预览/音频线不参与, 全是预览才留预览并降档)。18av_t 先不显示。
 # 目录双读失败回落写死清单: jsDelivr 分支树是搬家前旧快照 (无 jav
 # 子目录), GitHub API 未登录限流 60/时, VPN 共享出口两条路可同时
 # 为空 -> 有评论无播放线。回落清单是 2026-12-17 核实的仓库真实
@@ -144,6 +137,8 @@ class Spider(_BaseSpider):
         self._spider_cache = {}
         self._vod_cache = {}      # (fname, code) -> 展开/播放共用的源详情 vod
         self._vod_priority = {}   # (fname, code) -> LTX 排名 0=标题LTX+番号 1=LTX验到番号 2=其余
+        self._vod_category = {}   # (fname, code) -> 0 LTX 1 破解 2 普通
+        self._line_quality = {}   # (fname, code, 线序号) -> 画质分 (分辨率)
         self._expand_cache = {}   # (fname, code) -> [(线名, 线序号), ...]
         self._expand_elapsed = {} # (fname, code) -> 展开耗时秒 (排序用, 缓存命中不覆盖)
         self._expand_inflight = set()
@@ -241,18 +236,25 @@ class Spider(_BaseSpider):
                 "limit": len(items), "total": len(items)}
 
     # ---------- 首页/分类 ----------
+    _TAG_OPTS = [('淫亂真實', '23'), ('出軌', '51'), ('強姦', '52'), ('亂倫', '54'), ('溫泉', '56'), ('女同性戀', '64'), ('企畫', '86'), ('戀腿癖', '107'), ('獵豔', '112'), ('偷窺', '145'), ('洗澡', '165'), ('其他戀物癖', '2'), ('處女', '7'), ('性愛', '13'), ('學校作品', '33'), ('妄想', '34'), ('M男', '63'), ('跳舞', '75'), ('戀物癖', '103'), ('戀乳癖', '109'), ('惡作劇', '111'), ('運動', '128'), ('倒追', '130'), ('女同接吻', '132'), ('美容院', '135'), ('奴隸', '149'), ('白天出軌', '157'), ('流汗', '160'), ('性騷擾', '162'), ('情侶', '173'), ('爛醉如泥的', '184'), ('魔鬼系', '185'), ('處男', '187'), ('殘忍畫面', '196'), ('性感的', '200'), ('曬黑', '206'), ('雙性人', '211'), ('全裸', '218'), ('正太控', '221'), ('觸手', '234'), ('正常', '243'), ('奇異的', '244'), ('蠻橫嬌羞', '249'), ('性轉換·女體化', '258'), ('男同性戀', '277'), ('韓國', '291'), ('偷窺', '293'), ('形象俱樂部', '300'), ('友誼', '305'), ('亞洲', '316'), ('暗黑系', '318'), ('天賦', '323'), ('被外國人幹', '343'), ('刺青紋身', '344'), ('黑白配', '349'), ('絕頂高潮', '360'), ('運動', '361'), ('純欲', '362'), ('經歷告白', '386'), ('濕身', '387'), ('高中女生', '1'), ('美少女', '5'), ('已婚婦女', '20'), ('藝人', '27'), ('姐姐', '44'), ('各種職業', '47'), ('蕩婦', '48'), ('母親', '55'), ('辣妹', '67'), ('妓女', '70'), ('新娘，年輕妻子', '101'), ('女教師', '158'), ('白人', '6'), ('婆婆', '16'), ('女大學生', '30'), ('偶像', '32'), ('明星臉', '82'), ('大小姐', '105'), ('秘書', '108'), ('護士', '115'), ('角色扮演者', '118'), ('賽車女郎', '133'), ('家教', '136'), ('黑人演員', '137'), ('妹妹', '139'), ('寡婦', '140'), ('女醫生', '142'), ('老闆娘，女主人', '144'), ('女主播', '153'), ('其他學生', '163'), ('模特兒', '169'), ('格鬥家', '172'), ('展場女孩', '188'), ('禮儀小姐', '190'), ('女檢察官', '201'), ('講師', '204'), ('服務生', '224'), ('伴侶', '233'), ('車掌小姐', '237'), ('女兒', '245'), ('年輕女孩', '246'), ('公主', '264'), ('童年朋友', '265'), ('飛特族', '274'), ('亞洲女演員', '282'), ('痴漢', '341'), ('御宅族', '363'), ('老太婆', '365'), ('老年男性', '366'), ('拉拉隊', '371'), ('媽媽的朋友', '377'), ('養女', '383'), ('女王', '384'), ('眼鏡', '3'), ('角色扮演', '43'), ('內衣', '49'), ('制服', '58'), ('水手服', '78'), ('泳裝', '84'), ('和服，喪服', '95'), ('連褲襪', '106'), ('女傭', '113'), ('運動短褲', '127'), ('女戰士', '151'), ('校服', '154'), ('制服外套', '4'), ('裸體圍裙', '89'), ('女忍者', '96'), ('身體意識', '99'), ('OL', '114'), ('貓耳女', '116'), ('短裙', '125'), ('學校泳裝', '126'), ('迷你裙', '129'), ('浴衣', '143'), ('猥褻穿著', '156'), ('緊身衣', '177'), ('娃娃', '181'), ('蘿莉角色扮演', '182'), ('女裝人妖', '192'), ('絲襪、過膝襪', '198'), ('泡泡襪', '199'), ('空中小姐', '203'), ('旗袍', '207'), ('兔女郎', '216'), ('女祭司', '223'), ('動畫人物', '230'), ('迷你裙警察', '248'), ('修女', '270'), ('COSPLAY服飾', '297'), ('高跟鞋', '352'), ('靴子', '358'), ('熟女', '15'), ('巨乳', '17'), ('蘿莉塔', '19'), ('無毛', '22'), ('美臀', '57'), ('苗條', '65'), ('美乳', '91'), ('巨大陰莖', '98'), ('胖女人', '104'), ('平胸', '146'), ('素人', '338'), ('高挑', '62'), ('孕婦', '92'), ('大屁股', '131'), ('瘦小身型', '134'), ('變性者', '147'), ('肌肉', '166'), ('超乳', '217'), ('美腳', '339'), ('多毛', '388'), ('乳交', '14'), ('中出', '18'), ('多P', '24'), ('69', '25'), ('淫語', '36'), ('女上位', '37'), ('自慰', '38'), ('顏射', '46'), ('潮吹', '68'), ('口交', '72'), ('舔陰', '73'), ('肛門・肛交', '74'), ('手指插入', '77'), ('手淫', '102'), ('深喉', '123'), ('放尿', '42'), ('足交', '61'), ('按摩', '69'), ('吞精', '81'), ('母乳', '100'), ('濫交', '110'), ('接吻', '124'), ('拳交', '141'), ('飲尿', '195'), ('騎乗位', '197'), ('排便', '202'), ('食糞', '209'), ('剃毛', '340'), ('二穴同入', '342'), ('兩女一男', '354'), ('兩男兩女', '355'), ('兩男一女', '356'), ('打屁股', '368'), ('約會', '373'), ('不穿內褲', '374'), ('不穿胸罩', '375'), ('後入', '376'), ('瑜伽·健身', '378'), ('白眼失神', '379'), ('搔癢', '385'), ('凌辱', '21'), ('捆綁', '29'), ('緊縛', '31'), ('輪姦', '41'), ('玩具', '50'), ('SM', '60'), ('戶外', '66'), ('乳液', '71'), ('羞恥', '79'), ('女優按摩棒', '90'), ('拘束', '93'), ('調教', '94'), ('立即口交', '170'), ('跳蛋', '39'), ('監禁', '53'), ('按摩棒', '76'), ('插入異物', '120'), ('灌腸', '138'), ('藥物', '155'), ('露出', '159'), ('汽車性愛', '171'), ('催眠', '176'), ('鴨嘴', '179'), ('糞便', '180'), ('脫衣', '225'), ('子宮頸', '232'), ('導尿', '315'), ('蒙面・面罩', '346'), ('唾液敷面', '350'), ('乳釘、穿孔、乳環', '353'), ('口球', '357'), ('輔助自慰', '364'), ('夫妻交換', '369'), ('假陽具', '372'), ('鼻鉤', '380'), ('蠟燭', '382'), ('站立後入', '389'), ('單體作品', '28'), ('首次亮相', '80'), ('故事集', '164'), ('經典', '175'), ('戀愛', '178'), ('VR', '212'), ('感謝祭', '213'), ('給女性觀眾', '236'), ('無碼流出', '345'), ('4K', '347'), ('無碼破解', '348'), ('綜藝', '351'), ('LTX破解', '390'), ('精選綜合', '8'), ('國外進口', '9'), ('4小時以上作品', '10'), ('戲劇', '11'), ('成人電影', '12'), ('介紹影片', '26'), ('第一人稱攝影', '45'), ('薄馬賽克', '83'), ('數位馬賽克', '85'), ('投稿', '87'), ('業餘', '88'), ('紀錄片', '97'), ('去背影片', '117'), ('獨立製作', '121'), ('主觀視角', '148'), ('戰鬥行動', '150'), ('特效', '152'), ('16小時以上作品', '161'), ('局部特寫', '168'), ('重印版', '189'), ('歷史劇', '191'), ('寫真偶像', '194'), ('3D', '227'), ('原作改編', '238'), ('訪問', '242'), ('教學', '250'), ('恐怖', '253'), ('西洋片', '254'), ('科幻', '266'), ('行動', '267'), ('綜合短篇', '271'), ('滑稽模仿', '273'), ('男性', '280'), ('冒險', '284'), ('模擬', '285'), ('愛好，文化', '292'), ('懸疑', '296'), ('R-15', '311'), ('美少女電影', '312'), ('感官作品', '314'), ('觸摸打字', '325'), ('素人作品', '330'), ('HDTV', '335'), ('心理驚悚', '367'), ('養尊處優', '370'), ('共演', '381')]
+    _ACTOR_OPTS = [('田中檸檬（220）', 'kzx6'), ('波多野結衣（4290）', 'R2Vg'), ('新有菜（324）', 'RJM8'), ('三上悠亜（318）', 'Av2e'), ('明日花綺羅（402）', 'wm9B'), ('涼森玲夢（181）', 'KxPb'), ('七森莉莉（160）', 'Ewa2'), ('園田美櫻（155）', 'QE4G'), ('君島美緒（1109）', '96AR'), ('安齋拉拉（230）', 'DXE5'), ('高崎聖子（163）', 'x4MV'), ('JULIA（1255）', '1KBW'), ('相澤南（218）', 'RAnD'), ('篠田優（2310）', 'WE4e'), ('佐佐木明希（1163）', 'ZOM6'), ('鈴木心春（257）', 'b7A0'), ('彩美旬果（240）', '5Dya'), ('椎名空（704）', 'NO1N'), ('葵司（476）', 'A5yq'), ('紗倉真菜（268）', 'J9dd'), ('柚木蒂娜（538）', '33nb'), ('桃乃木香奈（307）', '0dKX'), ('三浦歩美（178）', '19yv'), ('吉沢明歩（1422）', '0yVv'), ('岬奈奈美（147）', 'QNen'), ('吉根柚莉愛（1011）', '0Bw3'), ('天使萌（325）', '5Oyz'), ('麻里梨夏（1192）', 'G9P5'), ('星奈愛（1004）', 'GMN7'), ('坂道美琉（247）', 'vd5z'), ('美谷朱里（1250）', 'gyRE'), ('水卜櫻（221）', '0edE'), ('希崎潔西卡（521）', 'dxne'), ('蓮實克蕾兒（1920）', 'B0nG'), ('結城乃乃（380）', '8GYx'), ('白桃花（365）', 'Xa1G'), ('愛音麻里亞（125）', 'Ng03'), ('浜崎真緒（2703）', '6v9D'), ('里美尤利婭（525）', 'dxqQ'), ('櫻空桃（311）', 'bvWB'), ('本田岬（305）', 'qOA9'), ('西條琉璃（473）', 'gDWg'), ('鈴村愛裏（333）', 'nRKm'), ('倉多真央（1369）', 'WZGR'), ('新井愛麗（1216）', 'rD3r'), ('若菜奈央（309）', 'w49n'), ('河合明日菜（205）', '69A0'), ('水野朝陽（1511）', '35re'), ('三原穗香（811）', 'g40m'), ('西野翔（587）', 'gB4E'), ('神坂朋子（199）', '0317'), ('小野夕子（203）', '0x0v'), ('波木遙（316）', 'p7Nw'), ('唯井真尋（163）', 'nAnV'), ('大槻響（3029）', 'BKMM'), ('天海翼（517）', 'N4YG'), ('桃谷繪裏香（40）', 'gwE'), ('九重環奈（23）', 'EKz4'), ('佐山愛（833）', 'PO5v'), ('佐佐波綾（805）', 'M15A'), ('蒂亞（282）', '9dQE'), ('跡美珠裏（949）', '3Jdb'), ('深田詠美（847）', 'pRMq'), ('篠田步美（1438）', '5R56'), ('本真友裡（1031）', 'E4bx'), ('神宮寺奈緒（724）', 'ZzNm'), ('香椎梨亞（252）', 'YZm6'), ('佳苗琉華（955）', 'O1bD'), ('小島南（441）', 'A2Q0'), ('山岸逢花（305）', '8BDW'), ('松下紗栄子（151）', '6qA7'), ('松本芽依（458）', '94m6'), ('長谷川るい（127）', 'GW77'), ('澀谷果步（813）', 'R1GK'), ('日向真凜（111）', '4rw3'), ('夢乃愛華（392）', 'AbBK'), ('戶田真琴（174）', '36Qa'), ('伊東千奈美（53）', '1014'), ('奧田咲（440）', 'wVVz'), ('上原亜衣（1348）', '2D6w'), ('友田彩也香（1094）', 'dENv'), ('吉高寧寧（204）', 'rPrR'), ('林美玲（18）', 'bdpe'), ('吉川蓮（53）', 'kyGz'), ('稻場流花（1194）', 'vNKW'), ('希島愛裏（468）', 'wK0z'), ('音梓（32）', 'XxvJ'), ('栄川乃亜（749）', '5rkM'), ('藤浦惠（520）', 'BWy1'), ('蕾（2194）', 'M6mA'), ('夕美紫苑（318）', 'wBND'), ('星野娜美（253）', '1B29'), ('推川悠裡（1140）', 'ZqB6'), ('河南實裡（423）', 'zkJ7'), ('七瀬あいり（92）', '5BeM'), ('桐嶋莉乃（326）', 'ne2M'), ('神波多一花（780）', 'N74b'), ('渚光希（1559）', 'YJeb'), ('宮崎彩（821）', 'eKgR'), ('柚月向日葵（90）', '7BQJ')]
+    _NEW_ACTOR_OPTS = [('桐谷エマ（4）', '0R0O7'), ('大原伶菜（2）', 'W1E2q'), ('夏目琴理（1）', 'zKg76'), ('橘春花（2）', 'MmNgR'), ('辻更紗（2）', 'p3RGw'), ('蒼井なぎさ（2）', '9DN0X'), ('尹秀雅（2）', 'YnbPp'), ('剱聖蓮（2）', 'RdgVD'), ('雪野緋七（2）', 'rm9Nr')]
     _CATS = [
-        ("latest", "最新", "/"),
+        ("hot", "热播榜", "/rankings/playback"),
+        ("rank_censored", "有码榜", "/rankings/movies?t=censored"),
+        ("rank_uncensored", "无码榜", "/rankings/movies?t=uncensored"),
+        ("ltx", "LTX破解", "/tags?c7=390"),
+        ("rank_fc2", "FC2榜", "/rankings/movies?t=fc2"),
+        ("rank_western", "欧美榜", "/rankings/movies?t=western"),
+        ("latest", "最新发布", "/"),
+        ("top250", "TOP250", "/rankings/top"),
+        ("tag_zone", "分类专区", "/tags"),
+        ("actor_zone", "女优专区", "/actors"),
+        ("new_actor", "热门新人", "/actors"),
         ("censored", "有码", "/"),
         ("uncensored", "无码", "/uncensored"),
         ("fc2", "FC2", "/fc2"),
         ("western", "欧美", "/western"),
-        ("hot", "热播", "/rankings/playback"),
-        ("top250", "TOP250", "/rankings/top"),
-        ("rank_censored", "有码排行", "/rankings/movies?t=censored"),
-        ("rank_uncensored", "无码排行", "/rankings/movies?t=uncensored"),
-        ("rank_western", "欧美排行", "/rankings/movies?t=western"),
-        ("rank_fc2", "FC2排行", "/rankings/movies?t=fc2"),
         ("rank_fanza", "FANZA奖", "/rankings/fanza_award"),
         ("actors", "女优", "/actors"),
         ("series_list", "系列", "/series"),
@@ -328,6 +330,23 @@ class Spider(_BaseSpider):
                                    ("单体作品", "single"), ("可下载", "download"),
                                    ("含字幕", "cnsub")]),
         ]
+        filters["ltx"] = list_flt
+        filters["tag_zone"] = [
+            cls._flt("tag", "题材", [("全部", "")] + list(cls._TAG_OPTS)),
+            cls._flt("vst", "排序", [("默认", ""), ("发布日期", "1"),
+                                     ("磁链更新", "2")]),
+        ]
+        filters["actor_zone"] = [
+            cls._flt("actor", "选择女优", [("全部", "")] + list(cls._ACTOR_OPTS)),
+        ]
+        filters["new_actor"] = [
+            cls._flt("actor", "选择新人", [("全部", "")] + list(cls._NEW_ACTOR_OPTS)),
+        ]
+        filters["latest"] = [
+            cls._flt("type", "类型", [("全部", ""), ("有码", "censored"),
+                                      ("无码", "uncensored"), ("欧美", "western"),
+                                      ("FC2", "fc2")]),
+        ] + list_flt
         return filters
 
     def homeContent(self, filter):
@@ -422,6 +441,47 @@ class Spider(_BaseSpider):
             params["page"] = str(page)
             return self._list_page(self._host + "/tags?" +
                                    urllib.parse.urlencode(params), page)
+        if tid in ("actor_zone", "new_actor"):
+            opts = self._ACTOR_OPTS if tid == "actor_zone" else self._NEW_ACTOR_OPTS
+            slug = pick("actor", tuple(v for _, v in opts))
+            if slug:
+                return self._list_page(self._host + "/actors/" + slug +
+                                       "?page=" + str(page), page)
+            if page > 1:
+                return {"list": [], "page": page, "pagecount": page,
+                        "limit": 0, "total": 0}
+            folders = [{"vod_id": "actor@" + v, "vod_name": n,
+                        "vod_pic": "", "vod_remarks": "女优",
+                        "vod_tag": "folder"} for n, v in opts]
+            return {"list": folders, "page": 1, "pagecount": 1,
+                    "limit": len(folders), "total": len(folders)}
+        if tid == "tag_zone":
+            tag = pick("tag", tuple(v for _, v in self._TAG_OPTS))
+            if not tag:
+                return self.categoryContent("latest", page, filter, {})
+            # 网页 tags 参数按分组: c1主题 c2角色 c3服装 c4体型 c5行为
+            # c6玩法 c7类型。_TAG_OPTS 沿 AVDB 分组顺序排列, 按区间取参数名;
+            # 锚点已核实: 美少女 c2=5、LTX破解 c7=390。全用 c7 会让
+            # 类型组以外的题材查错分组 (空/不对)。
+            idx = [v for _, v in self._TAG_OPTS].index(tag)
+            for end, param in ((60, "c1"), (113, "c2"), (152, "c3"),
+                               (172, "c4"), (212, "c5"), (249, "c6"),
+                               (len(self._TAG_OPTS), "c7")):
+                if idx < end:
+                    params[param] = tag
+                    break
+            vst = pick("vst", ("1", "2"))
+            if vst:
+                params["vst"] = vst
+            params["page"] = str(page)
+            return self._list_page(self._host + "/tags?" +
+                                   urllib.parse.urlencode(params), page)
+        if tid == "latest":
+            zone = pick("type", ("censored", "uncensored", "western", "fc2"))
+            if zone:
+                return self.categoryContent(zone, page, filter,
+                                            {"vft": ext.get("vft", ""),
+                                             "vst": ext.get("vst", "")})
         path = dict((t, p) for t, _, p in self._CATS).get(tid)
         if path is None:
             return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
@@ -1418,6 +1478,21 @@ class Spider(_BaseSpider):
     def _has_ltx(text):
         return "ltx" in str(text or "").lower()
 
+    _CRACK_RE = re.compile(
+        r"reducing[\s_-]*mosaic|reduce[\s_-]*mosaic|decensor|"
+        r"uncensored[\s_-]*leak|mosaic[\s_-]*reduc|"
+        r"破解|减码|減碼|无码流出|無碼流出|流出|薄码|薄碼|"
+        r"(?<![A-Za-z])RM(?![A-Za-z])", re.I)
+
+    @classmethod
+    def _version_category(cls, text):
+        """版本分类: 0 LTX, 1 破解/减码, 2 普通。"""
+        if cls._has_ltx(text):
+            return 0
+        if cls._CRACK_RE.search(str(text or "")):
+            return 1
+        return 2
+
     @staticmethod
     def _has_code(text, code):
         norm = lambda t: re.sub(r"[^a-z0-9]", "", str(t or "").lower())
@@ -1454,14 +1529,11 @@ class Spider(_BaseSpider):
         items = list(search.get("list") or [])
 
         def item_rank(it):
-            name = str(it.get("vod_name") or "")
-            if self._has_ltx(name) and self._has_code(name, code):
-                return 0
-            if self._has_ltx(name):
-                return 1
-            if self._has_code(name, code) or self._has_code(it.get("vod_id"), code):
-                return 2
-            return 3
+            name = " ".join(str(it.get(k) or "") for k in
+                            ("vod_name", "vod_remarks", "vod_class"))
+            cat = self._version_category(name)
+            has = self._has_code(name, code) or self._has_code(it.get("vod_id"), code)
+            return cat * 2 + (0 if has else 1)
 
         items = sorted(items, key=item_rank)  # 稳定排序, 同级保持站方原序
         target = None
@@ -1485,10 +1557,10 @@ class Spider(_BaseSpider):
         if items and item_rank(items[0]) == 0:
             target = items[0]
         if target is None:
-            # LTX 标题不带番号: 先逐条开详情验番号, 验到才算 LTX 版命中
-            target = verify([it for it in items if item_rank(it) == 1][:5])
+            # LTX/破解标题不带番号: 逐条开详情验番号, 验到才算该版命中
+            target = verify([it for it in items if item_rank(it) in (1, 3)][:5])
         if target is None:
-            target = next((it for it in items if item_rank(it) == 2), None)
+            target = next((it for it in items if item_rank(it) in (2, 4)), None)
         if target is None and items:
             target = verify(items[:5]) or items[0]
         if target is None:
@@ -1514,6 +1586,12 @@ class Spider(_BaseSpider):
         if priority is None:
             priority = self._vod_priority = {}
         priority[key] = rank
+        cat_map = getattr(self, "_vod_category", None)
+        if cat_map is None:
+            cat_map = self._vod_category = {}
+        cat_map[key] = min(self._version_category(search_title),
+                           self._version_category(detail_title),
+                           self._version_category(vod.get("vod_class")))
         vod_cache[key] = vod
         return vod
 
@@ -1630,8 +1708,7 @@ class Spider(_BaseSpider):
         折叠一次, 兜住旧缓存/外部注入的多线结果, 保证 cap 分配
         前优先源恒为单线 (含它同时是 LTX 源的情况)。
         """
-        if not expanded or len(expanded) <= 1 \
-                or self._preferred_index(fname) >= len(self._PREFERRED):
+        if not expanded or len(expanded) <= 1:
             return expanded
         best = max(range(len(expanded)),
                    key=lambda i: (self._line_quality_score(
@@ -1675,16 +1752,22 @@ class Spider(_BaseSpider):
                 else:
                     seen[label] = 1
                 lines.append((label, i))
-            if self._preferred_index(fname) < len(self._PREFERRED):
-                # 优先五源只留能播的最高画质一条 (序号 i 保留原线号,
-                # 点播 dyn idx 仍对得上); 预览线分垫底, 全预览才留。
-                best = max(range(count), key=lambda i: (
-                    -10000 if preview_flags[i] else
-                    self._line_quality_score(fname, flags[i], urls[i]), -i))
-                lines = [pair for pair in lines if pair[1] == best]
-            else:
-                # 同源正片线在前、预览线沉底 (序号 i 不变, 点播仍对得上)
-                lines.sort(key=lambda pair: preview_flags[pair[1]])
+            # 每源只留最高画质一条 (ji 2026-12-18 每类 10 个源);
+            # 序号 i 保留原线号, 点播 dyn idx 仍对得上; 预览垫底。
+            best = max(range(count), key=lambda i: (
+                -10000 if preview_flags[i] else
+                self._line_quality_score(fname, flags[i], urls[i]), -i))
+            lines = [pair for pair in lines if pair[1] == best]
+        qmap = getattr(self, "_line_quality", None)
+        if qmap is None:
+            qmap = self._line_quality = {}
+        title_blob = " ".join(str(vod.get(k) or "") for k in
+                              ("vod_name", "vod_remarks"))
+        for _label, i in lines:
+            score = self._line_quality_score(fname, flags[i], urls[i])
+            if score <= 0:
+                score = self._line_quality_score(fname, title_blob, "")
+            qmap[(fname, code.upper(), i)] = score
         expand_cache[key] = lines
         return lines
 
@@ -1697,7 +1780,8 @@ class Spider(_BaseSpider):
         if not code or not sources:
             ordered = sorted(enumerate(sources),
                                key=lambda pair: (self._preferred_index(pair[1][1]), pair[0]))
-            return [line for _, (name, fname) in ordered
+            return [("[普通·画质未知] " + line[0], line[1])
+                    for _, (name, fname) in ordered
                     for line in single(name, fname)][:10]
         results = {}
         # 展开调度顺序: 优先五源先跑, 其余保持目录序。旧版按目录字母序
@@ -1750,101 +1834,64 @@ class Spider(_BaseSpider):
                         results[(name, fname)] = self._expand_one(name, fname, code)
                     finally:
                         self._record_elapsed((fname, code.upper()), started)
-        # 预算内没返回 = 超时 (未知有无), 与确认没找到 (results 为 None)
-        # 区分: 超时的优先源保留优先位回落单线 (点播时通用搜索重试,
-        # 后台展开完成进缓存后下次直接展开), 不再沉到补位档被截掉。
-        timed_out = {(name, fname) for name, fname in sources
-                     if (name, fname) not in results}
-        # 排序分五档:
-        #  0 LTX 源 (rank 0 标题 LTX+番号在 rank 1 LTX 验到番号之前,
-        #    同 rank 按响应速度);
-        #  1 missav/Jable/18av/supjav/getav18, 按此固定序 —— 找到该番号
-        #    (展开成功) 或展开超时的占位; 确认没找到的不占位, 后面按
-        #    速度补上来;
-        #  2 其余找到的源, 按展开响应速度快->慢;
-        #  3 展开确认只有预览线的源 (线名全带预览标记): 哪怕是 LTX/
-        #    优先源也降到这里, 排在所有正片源之后;
-        #  4 没找到/展开失败/非优先源超时的回落单线, 只作补位
-        #    (优先源在前, 其余按耗时; 超时未返回的耗时未知排最后)。
+        # 二级分类 (ji 2026-12-18): 一级 LTX(0) > 破解(1) > 普通(2),
+        # 磁力在详情组装处恒排最后不变。每类最多 10 个源 (每源已
+        # 折叠为最高画质一条), 类内画质高->低、响应速度快->慢。
+        # 预览-only 与没找到/超时回落沉普通类末尾 (found 标记区分,
+        # 不抢正片名额; 类内仍按画质/速度排)。
         elapsed_map = getattr(self, "_expand_elapsed", None) or {}
+        cat_map = getattr(self, "_vod_category", None) or {}
+        qmap = getattr(self, "_line_quality", None) or {}
+        CAT_NAMES = ("LTX", "破解", "普通")
 
-        def tier_of(name, fname):
-            expanded = results.get((name, fname))
-            if expanded:
-                if all(self._is_preview_label(label) for label, _ in expanded):
-                    return 3
-                if self._source_rank(fname, code) < 2:
-                    return 0
-                if self._preferred_index(fname) < len(self._PREFERRED):
-                    return 1
-                return 2
-            if (name, fname) in timed_out \
-                    and self._preferred_index(fname) < len(self._PREFERRED):
-                return 1
-            return 4
+        def quality_of(fname, expanded):
+            if not expanded:
+                return 0
+            return qmap.get((fname, code.upper(), expanded[0][1]), 0) or 0
 
-        def order_key(pair):
-            idx, (name, fname) = pair
-            tier = tier_of(name, fname)
-            pref = self._preferred_index(fname)
-            elapsed = elapsed_map.get((fname, code.upper()), float("inf"))
-            if tier == 0:
-                return (0, self._source_rank(fname, code), elapsed, idx)
-            if tier == 1:
-                return (1, pref, 0, idx)
-            if tier == 2:
-                return (2, elapsed, 0, idx)
-            if tier == 3:
-                return (3, pref, elapsed, idx)
-            return (4, pref, elapsed, idx)
-
-        ordered = [pair[1] for pair in sorted(enumerate(sources), key=order_key)]
-        candidates = {}
-        for name, fname in ordered:
+        def classify(name, fname):
             expanded = self._collapse_preferred(
                 fname, results.get((name, fname)))
-            if expanded:
-                candidates[(name, fname)] = [
-                    (label, "播放$dyn:%s:%s:%d" % (fname, code, idx))
-                    for label, idx in expanded]
+            if expanded and not all(
+                    self._is_preview_label(label) for label, _ in expanded):
+                cat = cat_map.get((fname, code.upper()))
+                if cat is None:
+                    cat = 0 if self._source_rank(fname, code) < 2 else 2
+                return cat, 0, expanded
+            # 预览-only / 没找到 / 超时: 普通类末尾补位
+            return 2, 1, expanded
+
+        entries = []
+        for idx, (name, fname) in enumerate(sources):
+            cat, sink, expanded = classify(name, fname)
+            entries.append({
+                "idx": idx, "name": name, "fname": fname, "cat": cat,
+                "sink": sink, "expanded": expanded,
+                "quality": quality_of(fname, expanded),
+                "elapsed": elapsed_map.get((fname, code.upper()),
+                                           float("inf")),
+            })
+        entries.sort(key=lambda e: (e["cat"], e["sink"], -e["quality"],
+                                    e["elapsed"], e["idx"]))
+        lines, per_cat = [], [0, 0, 0]
+        for e in entries:
+            if per_cat[e["cat"]] >= 10:
+                continue
+            per_cat[e["cat"]] += 1
+            q = e["quality"]
+            # 展示档位归一 (supjav TV 内部 1000 分实为 1080, 备用 -30 同理)
+            tier = next((t for t in (2160, 1440, 1080, 720, 540, 480, 360)
+                         if q >= t - 40), 0)
+            qlabel = ("%dp" % tier) if tier else "画质未知"
+            prefix = "[%s·%s] " % (CAT_NAMES[e["cat"]], qlabel)
+            if e["expanded"]:
+                label, line_idx = e["expanded"][0]
+                lines.append((prefix + label,
+                              "播放$dyn:%s:%s:%d" % (e["fname"], code, line_idx)))
             else:
-                candidates[(name, fname)] = single(name, fname)
-        # cap 10 名额分配 (旧版按序整源塞入再截断, LTX 源内部线多时
-        # 如 sextb 5 线就把排在后面的优先源整源截掉): 先给 LTX 源
-        # 与优先五源各留首线 (优先源已折叠为单线最高画质), 再填
-        # LTX 内部线 (每源先到 3 线)、其余找到的源首线, 最后其余
-        # 内部线、只有预览的源与回落补位。选中的线仍按 ordered
-        # 源序输出。
-        phases = [
-            lambda tier, i: tier == 0 and i == 0,
-            lambda tier, i: tier == 1 and i == 0,
-            lambda tier, i: tier == 0 and 1 <= i <= 2,
-            lambda tier, i: tier == 2 and i == 0,
-            lambda tier, i: tier == 0 and i >= 3,
-            lambda tier, i: tier == 2 and i >= 1,
-            lambda tier, i: tier == 3 and i == 0,
-            lambda tier, i: tier == 3 and i >= 1,
-            lambda tier, i: tier == 4 and i == 0,
-        ]
-        selected = set()
-        for phase in phases:
-            for name, fname in ordered:
-                if len(selected) >= 10:
-                    break
-                tier = tier_of(name, fname)
-                for i in range(len(candidates[(name, fname)])):
-                    if len(selected) >= 10:
-                        break
-                    if phase(tier, i):
-                        selected.add((name, fname, i))
-            if len(selected) >= 10:
-                break
-        lines = []
-        for name, fname in ordered:
-            for i, line in enumerate(candidates[(name, fname)]):
-                if (name, fname, i) in selected:
-                    lines.append(line)
-        return lines[:10]
+                lines.append((prefix + e["name"],
+                              "播放$dyn:%s:%s:0" % (e["fname"], code)))
+        return lines
     def _play_dynamic(self, fname, code, idx=0):
         known = {"missav.py": self._play_missav, "Jable.py": self._play_jable, "18av.py": self._play_av18}
         # 已知源单线且未展开缓存时直连, 不必先通用搜索
