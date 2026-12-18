@@ -1690,13 +1690,25 @@ class Spider(_BaseSpider):
                           ("低清", 360)):
             if word in text:
                 score = max(score, val)
-        if str(fname or "").lower() == "supjav.py":
+        fname_low = str(fname or "").lower()
+        if fname_low == "supjav.py":
             tokens = set(re.split(r"[^A-Za-z]+", flag.upper()))
             for token, val in (("VOE", 1080), ("TV", 1000),
                                ("ST", 720), ("FST", 480)):
                 if token in tokens:
                     score = max(score, val)
                     break
+        elif fname_low == "javfuz.py":
+            # 线名无分辨率, 按源内实测: Vidara 含 1080p, F4 720p
+            if "vidara" in low:
+                score = max(score, 1080)
+            elif re.search(r"(?<![A-Za-z0-9])F4(?![A-Za-z0-9])", flag):
+                score = max(score, 720)
+        elif fname_low == "javyw.py":
+            # vidhigh/earnvid embed 的 hls master 实测含 1080p;
+            # 其它 embed 族画质未实测, 不编, 保持未知
+            if re.search(r"vidhigh|earnvid", str(url_group or ""), re.I):
+                score = max(score, 1080)
         if "备用" in text or "backup" in low:
             score -= 30
         return score
