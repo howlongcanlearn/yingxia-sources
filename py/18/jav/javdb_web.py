@@ -14,19 +14,34 @@
 # 展开排序 (ji 2026-12-18 二级分类): 一级 LTX > 破解 > 普通 > 磁力
 # (磁力线不变, 恒在最后); 非磁力每类最多 10 个源, 每源只留最高画质
 # 一条线, 类内先画质高->低、再网站响应速度快->慢, 线名标
-# [LTX·1080p]/[破解·720p]/[普通·画质未知]。画质以真实探测为准
-# (ji 2026-12-18: 不要只看线名标记): 展开时对每源至多 3 条非预览
-# 线调子源 playerContent 取真实播放地址, 再探 HLS master 的
+# [LTX·1080p]/[破解·720p]/[普通·画质未知]。候选是线级+集级:
+# 有些源 (GetAV) 单 flag 下挂多集名版本 (正片1080/uc-u_4k/
+# uc-ltx_1080p...), 只看 flag 首集会漏掉 LTX 集; 版本/画质集名
+# 逐集成候选, 分段/分集仍整线候选。类内先比版本类 (LTX 集胜
+# 普通 4K 集), 再比画质。画质以真实探测为准
+# (ji 2026-12-18: 不要只看线名标记): 展开时对每源全部非预览
+# 候选 (安全上限 20, 按类/标记画质排序, 预算内动态切片, 超时
+# 后台继续写缓存) 调子源 playerContent 取真实播放地址, 再探 HLS master 的
 # RESOLUTION/变体清单、DASH Representation、MP4 tkhd、fMP4 init/
 # TS 首分片 H.264 SPS 得实际分辨率; 探不到才回落线名/标题标记并
 # 标「未验」(如 [普通·720p未验]), 无标记仍「画质未知」。探测有
-# 每源总预算 (见 _probe_lines), 结果按 (源,番号,线号) 缓存; 响应
+# 每源总预算 (见 _probe_candidates), 结果按 (源,番号,候选) 缓存; 响应
 # 速度只算搜索->详情耗时, 不含探测, 免得探得越认真排得越后。
-# 分类按该源选中版本的
-# 标题/备注/类别判: LTX 标记 > 破解/减码/reducing mosaic/无码流出
-# 等标记 > 普通。选片同序: LTX 版 > 破解版 > 普通版。预览-only
+# 全仓审计 (2026-12-20, 23 源 SNOS-334/IPZZ-971): 相关/热门推荐
+# flag 永不逐集化、rel:/@@@ 集剔除 (123AV/AV01/AV星球曾拆爆播错片);
+# 单 flag 多服务器集 (FCJAV F4/SW/DD) 逐集比; 分段 flag 无合并正片
+# (7mmtv CD1/CD2) 降权于单集全片; 占位「暂无可用线路」按预览沉底
+# 并放宽合并类; 版本标记扫 vod_id slug (missav uncensored-leak) 与
+# LADA/马赛克破坏/无修正/骑兵。
+# 分类按线/集显式标记判 (集名 uc-ltx_1080p 即 LTX, 不只看标题),
+# 无标记才继承选中版本标题/备注/类别: LTX > 破解/减码/reducing
+# mosaic/无码流出等标记 > 普通。选片同序。预览-only
 # 沉普通类末尾并标预览; 没找到/超时回落单线沉普通类末尾补位。
-# 展开调度优先源先跑 (否则字母序队列里排后的优先源易被慢源饿死超时)。
+# 展开调度: 已知 LTX/破解强源 (javfuz/javyw/sextb/tbjav/topjav)
+# 先跑占满首波 5 线程, 再优先五源, 其余目录序 (否则冷缓存 25s
+# 预算里排后的 LTX 源被慢源饿死, 详情里一个 LTX 都没有)。单源
+# 搜索->详情分级封顶 (强源/优先 22s、普通 12s)、探测与展开
+# 合计封顶约 20s, 防慢源占死线程。
 # 目录双读失败回落写死清单: jsDelivr 分支树是搬家前旧快照 (无 jav
 # 子目录), GitHub API 未登录限流 60/时, VPN 共享出口两条路可同时
 # 为空 -> 有评论无播放线。回落清单是 2026-12-17 核实的仓库真实
@@ -148,8 +163,9 @@ class Spider(_BaseSpider):
         self._vod_cache = {}      # (fname, code) -> 展开/播放共用的源详情 vod
         self._vod_priority = {}   # (fname, code) -> LTX 排名 0=标题LTX+番号 1=LTX验到番号 2=其余
         self._vod_category = {}   # (fname, code) -> 0 LTX 1 破解 2 普通
-        self._line_quality = {}   # (fname, code, 线序号) -> (画质分, 已实探, 码率)
-        self._quality_probe_cache = {}  # (fname, code, 线序号) -> (宽, 高, 码率) 实探结果
+        self._line_quality = {}   # (fname, code, 候选key "flag:ep") -> (画质分, 已实探, 码率)
+        self._line_category = {}  # (fname, code, 候选key) -> 0 LTX 1 破解 2 普通
+        self._quality_probe_cache = {}  # (fname, code, 候选key) -> (宽,高,码率,已实探)
         self._expand_started = {}  # (fname, code) -> 展开开始时刻 (速度排序不含探测)
         self._expand_cache = {}   # (fname, code) -> [(线名, 线序号), ...]
         self._expand_elapsed = {} # (fname, code) -> 展开耗时秒 (排序用, 缓存命中不覆盖)
@@ -750,10 +766,11 @@ class Spider(_BaseSpider):
     def playerContent(self, flag, id, vipFlags=None):
         raw = str(id or "").rsplit("$", 1)[-1].strip()
         if raw.startswith("dyn:"):
-            parts = raw.split(":", 3)
+            parts = raw.split(":")
             if len(parts) >= 3:
-                idx = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() else 0
-                return self._play_dynamic(parts[1], parts[2], idx)
+                idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+                ep_idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None
+                return self._play_dynamic(parts[1], parts[2], idx, ep_idx)
         if raw.lower().startswith(("magnet:", "ed2k:")):
             size = 0
             if "|javdb_size=" in raw:
@@ -1427,10 +1444,12 @@ class Spider(_BaseSpider):
                         and name.lower() not in self._HIDDEN_SOURCES:
                     sources.append((name[:-3], name))
         if not sources and self._github_dir.endswith("py/18/jav"):
-            names = ("123AV18.py", "18av.py", "AV0118.py",
-                     "AV星球18.py", "AdultAV18.py", "Jable.py", "JavDay.py",
-                     "Javmenu.py", "Javtiful.py", "ThisAV18.py", "supjav.py",
-                     "getav18.py", "javrate.py", "missav.py", "sextb.py")
+            names = ("123AV18.py", "18av.py", "7mmtv.py", "AV0118.py",
+                     "AV星球18.py", "AdultAV18.py", "FCJAV.py", "Jable.py",
+                     "JavDay.py", "Javmenu.py", "Javtiful.py", "ThisAV18.py",
+                     "getav18.py", "javfuz.py", "javmost.py", "javrate.py",
+                     "javyw.py", "missav.py", "sextb.py", "supjav.py",
+                     "tbjav.py", "topjav.py")
             return sorted(((n[:-3], n) for n in names
                            if n.lower() not in self._HIDDEN_SOURCES),
                           key=lambda x: x[1].lower())
@@ -1495,7 +1514,11 @@ class Spider(_BaseSpider):
     _CRACK_RE = re.compile(
         r"reducing[\s_-]*mosaic|reduce[\s_-]*mosaic|decensor|"
         r"uncensored[\s_-]*leak|mosaic[\s_-]*reduc|"
-        r"破解|减码|減碼|无码流出|無碼流出|流出|薄码|薄碼|"
+        r"破解|减码|減碼|减少马赛克|減少馬賽克|马赛克减少|馬賽克減少|"
+        r"薄马赛克|薄馬賽克|无码流出|無碼流出|流出|薄码|薄碼|"
+        r"马赛克破坏|馬賽克破壞|モザイク破壊|无修正|無修正|"
+        r"去码|去碼|去马|去馬|骑兵|騎兵|"
+        r"(?<![A-Za-z])LADA(?![A-Za-z])|"
         r"(?<![A-Za-z])RM(?![A-Za-z])", re.I)
 
     @classmethod
@@ -1511,6 +1534,16 @@ class Spider(_BaseSpider):
     def _has_code(text, code):
         norm = lambda t: re.sub(r"[^a-z0-9]", "", str(t or "").lower())
         return bool(norm(code)) and norm(code) in norm(text)
+
+    @staticmethod
+    def _has_code_exact(text, code):
+        """番号精确命中: SNOS-334 不误命中 SNOS-3340, 允许 -LTX 后缀。"""
+        parts = re.findall(r"[A-Za-z]+|\d+", str(code or ""))
+        if not parts:
+            return False
+        pat = r"[-_ ]?".join(re.escape(x) for x in parts)
+        return bool(re.search(r"(?<![A-Za-z0-9])" + pat + r"(?![0-9])",
+                              str(text or ""), re.I))
 
     def _source_rank(self, fname, code):
         """该源对该番号的 LTX 排名: 0 标题含 LTX+番号, 1 LTX 且验到番号, 2 其余/未知。"""
@@ -1544,7 +1577,7 @@ class Spider(_BaseSpider):
 
         def item_rank(it):
             name = " ".join(str(it.get(k) or "") for k in
-                            ("vod_name", "vod_remarks", "vod_class", "type_name", "vod_tag"))
+                            ("vod_name", "vod_remarks", "vod_class", "type_name", "vod_tag", "vod_id"))
             cat = self._version_category(name)
             has = self._has_code(name, code) or self._has_code(it.get("vod_id"), code)
             return cat * 2 + (0 if has else 1)
@@ -1552,17 +1585,26 @@ class Spider(_BaseSpider):
         items = sorted(items, key=item_rank)  # 稳定排序, 同级保持站方原序
         target = None
         prefetched = None  # 详情校验时已取到的 vod, 免得再取一次
+        prefetched_id = None
+        detail_cache = {}
+
+        def get_detail(item):
+            vid = str(item.get("vod_id") or "")
+            if vid not in detail_cache:
+                d = spider.detailContent([item.get("vod_id")]) or {}
+                detail_cache[vid] = (d.get("list") or [{}])[0]
+            return detail_cache[vid]
 
         def verify(candidates):
-            nonlocal prefetched
+            nonlocal prefetched, prefetched_id
             for item in candidates:
                 try:
-                    d = spider.detailContent([item.get("vod_id")]) or {}
-                    v = (d.get("list") or [{}])[0]
+                    v = get_detail(item)
                     blob = " ".join(str(v.get(k) or "") for k in
                                     ("vod_name", "vod_content", "vod_class", "vod_remarks", "type_name", "vod_tag"))
                     if self._has_code(blob, code):
                         prefetched = v
+                        prefetched_id = str(item.get("vod_id") or "")
                         return item
                 except Exception:
                     continue
@@ -1579,13 +1621,91 @@ class Spider(_BaseSpider):
             target = verify(items[:5]) or items[0]
         if target is None:
             return None
-        if prefetched is not None and str(prefetched.get("vod_play_url") or ""):
+        if prefetched is not None and prefetched_id == str(target.get("vod_id") or "") \
+                and str(prefetched.get("vod_play_url") or ""):
             vod = prefetched
         else:
-            detail = spider.detailContent([target.get("vod_id")]) or {}
-            vod = (detail.get("list") or [{}])[0]
+            vod = get_detail(target)
         if not str(vod.get("vod_play_url") or ""):
-            return None
+            # 最佳类条目详情无线 (javyw/7mmtv 诚实空 play_url) 时
+            # 试其余 exact/已验番号项, 不直接放弃整源让低类可播版陪葬
+            for it in items[:6]:
+                if it is target:
+                    continue
+                blob = " ".join(str(it.get(k) or "") for k in
+                                ("vod_name", "vod_remarks", "vod_id"))
+                if not self._has_code_exact(blob, code):
+                    continue
+                try:
+                    v = get_detail(it)
+                except Exception:
+                    continue
+                if str(v.get("vod_play_url") or ""):
+                    target, vod = it, v
+                    break
+            if not str(vod.get("vod_play_url") or ""):
+                return None
+        # 多版本搜索项合并: 同一番号 LTX/破解/普通可能是多个搜索项
+        # (javfuz/javyw/123AV 实证), 旧版只取选中一项详情, 同类另一
+        # 项里更高画质线永远看不到。合并 exact 番号且类不差于选中项
+        # 的至多 4 项线路, flag 前缀标版本类供候选分类; 选中项只有
+        # 预览时放宽到下一类, 免得 LTX 预览沉底、破解正片被丢。
+        def item_cat(it):
+            return self._version_category(" ".join(
+                str(it.get(k) or "") for k in
+                ("vod_name", "vod_remarks", "vod_class", "type_name", "vod_tag", "vod_id")))
+        target_cat = item_cat(target)
+        _flags0 = str(vod.get("vod_play_from") or "").split("$$$")
+        _urls0 = str(vod.get("vod_play_url") or "").split("$$$")
+        target_preview_only = all(
+            self._flag_is_preview(_flags0[i], _urls0[i])
+            for i in range(min(len(_flags0), len(_urls0)))) if _flags0 else True
+        cat_cap = target_cat + (1 if target_preview_only else 0)
+        exact_items = [target]
+        seen_ids = {str(target.get("vod_id") or "")}
+        for it in items:
+            vid = str(it.get("vod_id") or "")
+            if vid in seen_ids or item_cat(it) > cat_cap:
+                continue
+            blob = " ".join(str(it.get(k) or "") for k in
+                            ("vod_name", "vod_remarks", "vod_id"))
+            verified = False
+            if vid in detail_cache:
+                dv = detail_cache[vid] or {}
+                verified = self._has_code(" ".join(
+                    str(dv.get(k) or "") for k in
+                    ("vod_name", "vod_content", "vod_remarks")), code)
+            if self._has_code_exact(blob, code) or verified:
+                seen_ids.add(vid)
+                exact_items.append(it)
+            if len(exact_items) >= 6:
+                break
+        merged_cats = [target_cat]
+        if len(exact_items) > 1:
+            cat_names = ("LTX", "破解", "普通")
+            merged_flags, merged_urls, seen_lines = [], [], set()
+            for it in exact_items:
+                try:
+                    v = vod if it is target else get_detail(it)
+                except Exception:
+                    continue
+                if not str(v.get("vod_play_url") or ""):
+                    continue
+                merged_cats.append(item_cat(it))
+                vflags = str(v.get("vod_play_from") or "").split("$$$")
+                vurls = str(v.get("vod_play_url") or "").split("$$$")
+                for fi in range(min(len(vflags), len(vurls))):
+                    flag = cat_names[item_cat(it)] + "·" + (
+                        vflags[fi].strip() or ("线路%d" % (fi + 1)))
+                    if (flag, vurls[fi]) in seen_lines:
+                        continue
+                    seen_lines.add((flag, vurls[fi]))
+                    merged_flags.append(flag)
+                    merged_urls.append(vurls[fi])
+            if len(merged_flags) > min(len(_flags0), len(_urls0)):
+                vod = dict(vod)
+                vod["vod_play_from"] = "$$$".join(merged_flags)
+                vod["vod_play_url"] = "$$$".join(merged_urls)
         search_title = str(target.get("vod_name") or "")
         detail_title = " ".join(str(vod.get(k) or "") for k in ("vod_name", "vod_remarks"))
         if self._has_ltx(search_title) and self._has_code(search_title, code):
@@ -1603,23 +1723,61 @@ class Spider(_BaseSpider):
         cat_map = getattr(self, "_vod_category", None)
         if cat_map is None:
             cat_map = self._vod_category = {}
+        # 分类字段必须含搜索结果项的备注/类别/标签: 7mmtv 的
+        # 「無碼破解」、supjav 译后「减少马赛克」只出现在搜索备注里,
+        # 详情标题没有, 漏看就把破解版误判普通。LTX 仍最优先
+        # (_version_category 先判 LTX, min 取最靠前类)。
         cat_map[key] = min(self._version_category(search_title),
                            self._version_category(detail_title),
                            self._version_category(vod.get("vod_class")),
                            self._version_category(vod.get("type_name")),
+                           self._version_category(vod.get("vod_tag")),
+                           self._version_category(target.get("vod_remarks")),
+                           self._version_category(target.get("vod_class")),
                            self._version_category(target.get("type_name")),
-                           self._version_category(vod.get("vod_tag")))
+                           self._version_category(target.get("vod_tag")),
+                           min(merged_cats))
         vod_cache[key] = vod
         return vod
 
+    # 已知 LTX/破解强源: 展开调度最前 (冷缓存首波 5 线程全给它们,
+    # 否则 javfuz 排调度第 13、其余更后, 25s 预算到点一个 LTX 都
+    # 没展开)。序: javfuz/javyw (LTX 在线量最大) > sextb > tbjav
+    # (LTX) > topjav (破解量大)。
+    # GetAV 单 flag 集内含 uc-ltx_* 集 (SNOS-334 实证), 也是 LTX 强源,
+    # 排 sextb 前 (API 快); 123AV 有 uncensored-leaked 版, 排强源末。
+    _STRONG_SOURCES = ("javfuz.py", "javyw.py", "getav18.py", "sextb.py",
+                       "tbjav.py", "topjav.py", "123av18.py")
     # LTX 之后固定优先的源 (按此序, 找到该番号才占位)
     _PREFERRED = ("missav.py", "jable.py", "18av.py", "supjav.py", "getav18.py")
+    # 单源搜索->详情封顶 (分级): ThisAV 实测 84s 占死一个展开
+    # 线程, 普通源 12s 封顶早放行给排队源; 强源/优先源是首波
+    # 重点, 给 22s 余量 (真机慢站搜索+详情两次请求), 不为腾位
+    # 给普通源而砍掉 LTX。超时先回落沉底, 后台线程继续跑完写
+    # vod 缓存, 下次打开直接命中。
+    _EXPAND_RESOLVE_TIMEOUT = 12.0
+    _EXPAND_RESOLVE_TIMEOUT_STRONG = 22.0
 
     def _preferred_index(self, fname):
         try:
             return self._PREFERRED.index(str(fname or "").lower())
         except ValueError:
             return len(self._PREFERRED)
+
+    def _resolve_timeout(self, fname):
+        if self._schedule_key(fname, 0)[0] < 2:
+            return self._EXPAND_RESOLVE_TIMEOUT_STRONG
+        return self._EXPAND_RESOLVE_TIMEOUT
+
+    def _schedule_key(self, fname, idx):
+        """展开调度序: 强源 (0) > 优先五源 (1) > 其余目录序 (2)。"""
+        low = str(fname or "").lower()
+        if low in self._STRONG_SOURCES:
+            return 0, self._STRONG_SOURCES.index(low), idx
+        pref = self._preferred_index(fname)
+        if pref < len(self._PREFERRED):
+            return 1, pref, idx
+        return 2, 0, idx
 
     def _record_elapsed(self, key, started):
         elapsed = getattr(self, "_expand_elapsed", None)
@@ -1660,7 +1818,23 @@ class Spider(_BaseSpider):
     @staticmethod
     def _is_preview_label(text):
         t = str(text or "").lower()
-        return any(m in t for m in ("预览", "预告", "preview", "trailer", "sample"))
+        return any(m in t for m in ("预览", "预告", "preview", "trailer", "sample",
+                                    "暂无可用", "暫無可用", "暂无线路", "暫無線路",
+                                    "no available", "unavailable"))
+
+    @staticmethod
+    def _is_related_label(text):
+        """相关推荐线 (挂的是别的番号): 不得探测/选线, 否则探到
+        别的片更高画质会被选为本源最高画质线, 点开播错片 (123AV
+        第二条线即此例)。只认明确复合词, 不认单独「相关/推荐」
+        (可能是本片推荐线)。"""
+        t = str(text or "").lower()
+        return any(m in t for m in (
+            "相关推荐", "相關推薦", "相关影片", "相關影片",
+            "推荐影片", "推薦影片", "猜你喜欢", "猜你喜歡",
+            "为你推荐", "為你推薦", "热门推荐", "熱門推薦",
+            "热门影片", "熱門影片", "人气推荐", "人氣推薦",
+            "related", "recommend"))
 
     def _flag_is_preview(self, flag, url_group):
         """单条内部线是否只有预览: 线名标预览, 或线名没标但集名全是
@@ -1673,6 +1847,155 @@ class Spider(_BaseSpider):
             return False
         return all(self._is_preview_label(n) or "音频" in n or "audio" in n.lower()
                    for n in ep_names)
+
+    @classmethod
+    def _explicit_category(cls, text, allow_ordinary=False):
+        """显式版本类: LTX=0 破解=1; allow_ordinary 时普通/原版/raw_=2。
+        无显式标记返回 None (由调用方继承标题类), 不把无标记误判普通
+        后再覆盖标题 LTX。"""
+        t = str(text or "")
+        if cls._has_ltx(t):
+            return 0
+        if cls._CRACK_RE.search(t):
+            return 1
+        if re.search(r"uncensored|无码|無碼|(?<![A-Za-z])uc[\s_-]", t, re.I):
+            return 1
+        if allow_ordinary and re.search(
+                r"普通|原版|(?<![A-Za-z])raw[\s_-]", t, re.I):
+            return 2
+        return None
+
+    @staticmethod
+    def _parse_episodes(url_group):
+        eps = []
+        for raw in str(url_group or "").split("#"):
+            if not raw.strip():
+                continue
+            if "$" in raw:
+                name, ep_id = raw.rsplit("$", 1)
+            else:
+                name, ep_id = "", raw
+            eps.append((name.strip(), ep_id.strip(), raw))
+        return eps
+
+    def _ep_usable(self, ep_name, ep_id):
+        if "@@@" in str(ep_id or "") or str(ep_id or "").startswith("rel:"):
+            return False  # 相关推荐集 (GetAV @@@ / 123AV·FCJAV·AV星球 rel:) 是别的片
+        if self._is_preview_label(ep_name) or self._is_related_label(ep_name):
+            return False
+        low = str(ep_name or "").lower()
+        return "音频" not in ep_name and "audio" not in low
+
+    _EP_MARKER_RE = re.compile(
+        r"ltx|reducing|decensor|uncensored|破解|减码|減碼|流出|无码|無碼|"
+        r"中字|字幕|原版|普通|正片|原画|蓝光|超清|高清|标清|流畅|"
+        r"(?:2160|1440|1080|720|540|480|360|240)\s*p?|4k|2k|uhd|"
+        r"(?<![A-Za-z])raw[\s_-]|(?<![A-Za-z])uc[\s_-]|"
+        r"线路|線路|服务器|服務器|server|fhd|full[\s_-]*hd|"
+        r"(?<![A-Za-z])hd(?![A-Za-z])|(?<![A-Za-z])sd(?![A-Za-z])|"
+        r"voe|streamtape|dood|filemoon|vidara", re.I)
+    _EP_PART_RE = re.compile(
+        r"第\s*\d+\s*[集话話部段]|part\s*\d|cd\s*\d|segment|"
+        r"分段|片段\s*\d|上集|下集|上篇|下篇", re.I)
+
+    def _line_candidates(self, fname, flags, urls, preview_flags, vod_cat):
+        """展开候选: 版本/画质集逐集候选, 分段集整线候选。
+
+        GetAV 单 flag 集名: 正片1080/720/480、uc-u_4k、uc-ltx_1080p
+        等是同一片的替代版本, 必须逐集比类+画质; javfuz/javyw 的
+        正片+分段是同一线的前后段, 只能整线取正片集, 逐集比会
+        选到后段。判别: 可用集>=2、带版本/画质/线路标记>=2、
+        且无分集/分段/纯序号集名时才逐集。"""
+        candidates = []
+        for i in range(min(len(flags), len(urls))):
+            flag = str(flags[i] or "").strip()
+            eps = self._parse_episodes(urls[i])
+            usable = [j for j, (n, eid, _r) in enumerate(eps)
+                      if self._ep_usable(n, eid)]
+            names = [eps[j][0] for j in usable]
+            sequential = bool(names) and all(
+                re.fullmatch(r"\d{1,3}", n or "") for n in names)
+            related_flag = self._is_related_label(flag)
+            # 他片标题集 (相关/热门推荐) 标题里满是版本/画质词,
+            # 绝不能逐集化 (123AV/AV01/AV星球实证播错片); 集名带
+            # 别的番号同样是他片标题, 不逐集。
+            foreign_title = any(
+                re.search(r"(?<![A-Za-z0-9])[A-Za-z]{2,6}[- ]?\d{3,4}(?![0-9])",
+                          n or "") for n in names)
+            # 单 flag 多服务器集 (FCJAV 正片下 F4/SW/DD…): 集名是
+            # 短服务器名、无标记, 旧门槛不逐集 -> 只探/播首集,
+            # 最佳线在后面永远选不到。短名+互异+非标题即替代线。
+            server_eps = (
+                len(usable) >= 2 and len(set(names)) == len(names)
+                and all(0 < len(n or "") <= 14 for n in names)
+                and not foreign_title)
+            alternatives = (
+                not related_flag and not preview_flags[i]
+                and len(usable) >= 2 and not sequential
+                and not any(self._EP_PART_RE.search(n or "") for n in names)
+                and (sum(1 for n in names
+                         if self._EP_MARKER_RE.search(n or "")) >= 2
+                     or server_eps))
+            flag_cat = self._explicit_category(flag, allow_ordinary=True)
+            if alternatives:
+                for j in usable:
+                    ep_name, ep_id, raw = eps[j]
+                    ep_cat = self._explicit_category(
+                        ep_name, allow_ordinary=True)
+                    cat = ep_cat if ep_cat is not None else (
+                        flag_cat if flag_cat is not None else vod_cat)
+                    candidates.append({
+                        "key": "%d:%d" % (i, j), "flag_i": i, "ep_j": j,
+                        "flag": flag, "ep_name": ep_name, "ep_id": ep_id,
+                        "kind": "ep", "cat": cat,
+                        "preview": bool(preview_flags[i]),
+                        "related": related_flag, "segmented": False,
+                        "name_score": max(
+                            self._line_quality_score(fname, ep_name, raw),
+                            self._line_quality_score(fname, flag, "")),
+                    })
+                continue
+            part_eps = any(self._EP_PART_RE.search(eps[j][0] or "")
+                           for j in usable)
+            has_full = any("正片" in (eps[j][0] or "") for j in usable)
+            # 分段 flag 无合并正片集 (7mmtv CD1/CD2): 首集只是
+            # 前半段, 选线时降权于单集全片线, 不靠画质抢位。
+            segmented = len(usable) >= 2 and part_eps and not has_full
+            if usable and not part_eps and not sequential and not related_flag:
+                # 非分段多集未逐集化时也选最佳集播, 不播首集却
+                # 按后面集的画质标线 (旧版 name_score 取 max)。
+                def _ep_rank(j):
+                    c = self._explicit_category(eps[j][0], allow_ordinary=True)
+                    return (-(c if c is not None else vod_cat),
+                            self._line_quality_score(fname, eps[j][0], eps[j][2]),
+                            -j)
+                ep_j = max(usable, key=_ep_rank)
+            else:
+                # 分段取合并正片集优先, 否则首集
+                ep_j = next((j for j in usable
+                             if "正片" in (eps[j][0] or "")),
+                            usable[0] if usable else 0)
+            ep_name = eps[ep_j][0] if eps else ""
+            ep_id = eps[ep_j][1] if eps else ""
+            explicit = [c for c in (
+                self._explicit_category(ep_name),
+                flag_cat if (flag_cat is not None and flag_cat < 2
+                             or re.match(r"普通|原版", flag)) else None)
+                if c is not None]
+            cat = min(explicit) if explicit else vod_cat
+            ep_scores = [self._line_quality_score(fname, eps[j][0], eps[j][2])
+                         for j in usable]
+            candidates.append({
+                "key": "%d:%d" % (i, ep_j), "flag_i": i, "ep_j": ep_j,
+                "flag": flag, "ep_name": ep_name, "ep_id": ep_id,
+                "kind": "flag", "cat": cat,
+                "preview": bool(preview_flags[i]) or not usable,
+                "related": related_flag, "segmented": segmented,
+                "name_score": max(
+                    [self._line_quality_score(fname, flag, urls[i])]
+                    + ep_scores),
+            })
+        return candidates
 
     def _line_quality_score(self, fname, flag, url_group=""):
         """单条内部线的可播画质分 (优先五源多线只留最高分一条)。
@@ -1691,10 +2014,17 @@ class Spider(_BaseSpider):
                     for ep in str(url_group or "").split("#") if ep.strip()]
         text = flag + " " + (ep_names[0] if ep_names else "")
         if self._is_preview_label(text) or "音频" in text \
-                or "audio" in text.lower():
+                or "audio" in text.lower() or self._is_related_label(flag):
             return -10000
+        text = re.sub(r"(超清|高清|蓝光)正片", "正片", text)
         low = text.lower()
         score = 0
+        if "fhd" in low or re.search(r"full[\s_-]*hd", low):
+            score = max(score, 1080)
+        elif re.search(r"(?<![a-z])hd(?![a-z])", low):
+            score = max(score, 720)
+        elif re.search(r"(?<![a-z])sd(?![a-z])", low):
+            score = max(score, 480)
         for m in re.finditer(r"(2160|1440|1080|720|540|480|360|240)",
                              low):
             score = max(score, int(m.group(1)))
@@ -1736,12 +2066,15 @@ class Spider(_BaseSpider):
 
     # ---------- 真实画质探测 (ji 2026-12-18) ----------
     # 线名标记会撒谎/缺失: 展开时调子源 playerContent 拿真实播放
-    # 地址再探分辨率。预算: 每源总 10s、至多 3 条非预览线、单线
-    # 至多 7s (daemon 线程 join 超时先放行, 后台探到仍写缓存/qmap,
-    # 下次打开排序即按实探值)。探不到不编: 回落线名标记标「未验」。
+    # 地址再探分辨率。预算: 每源总 10s、全部非预览候选都探 (安全
+    # 上限 16, 按版本类/标记画质排序, join 切片随剩余候选动态分,
+    # 单线至多 7s; daemon 线程 join 超时先放行, 后台探到仍写
+    # 缓存/qmap, 下次打开排序即按实探值)。旧版至多探标记画质
+    # 前 3 条: 无标记真 1080 线排第 4 就永远探不到、也选不上。
+    # 探不到不编: 回落线名标记标「未验」。
     _PROBE_SOURCE_BUDGET = 10.0
     _PROBE_LINE_BUDGET = 7.0
-    _PROBE_MAX_LINES = 3
+    _PROBE_MAX_LINES = 20
 
     @staticmethod
     def _quality_tier(width, height):
@@ -2009,6 +2342,7 @@ class Spider(_BaseSpider):
         variants = []  # (tier, bw, w, h, uri)
         pending = None
         segments, map_uri = [], ""
+        encrypted = False  # EXT-X-KEY AES-128: 分片密文探不到 SPS
         for raw in str(text or "").splitlines():
             line = raw.strip()
             if line.startswith("#EXT-X-STREAM-INF:"):
@@ -2017,6 +2351,9 @@ class Spider(_BaseSpider):
                 pending = (int(res.group(1)) if res else 0,
                            int(res.group(2)) if res else 0,
                            int(bw.group(1)) if bw else 0)
+            elif line.startswith("#EXT-X-KEY:"):
+                if re.search(r"METHOD=(AES-128|SAMPLE-AES)", line):
+                    encrypted = True
             elif line.startswith("#EXT-X-MAP:"):
                 m = re.search(r'URI="([^"]+)"', line)
                 if m and not map_uri:
@@ -2049,10 +2386,15 @@ class Spider(_BaseSpider):
             if marker:
                 return 0, marker, max(v[1] for v in variants), False
             return None
-        # 媒体清单: fMP4 init (tkhd) 优先, 否则首分片 SPS
+        # 媒体清单: fMP4 init (tkhd) 优先, 否则首分片 SPS。
+        # AES-128 加密清单 (getav/Jable 实证) 首分片是密文, SPS
+        # 必然探不到, 直接放弃分片探测回落未验, 省预算; init
+        # 段通常未加密, 仍可探 tkhd。
         for uri, is_init in ((map_uri, True),
                              (segments[0] if segments else "", False)):
             if not uri or time.time() >= deadline:
+                continue
+            if encrypted and not is_init:
                 continue
             _st, _hd, body, _fu = self._probe_fetch(
                 uri, headers, min(4.0, deadline - time.time()),
@@ -2141,18 +2483,19 @@ class Spider(_BaseSpider):
             return best
         return None
 
-    def _probe_one_line(self, spider, flag, url_group, deadline):
-        """调子源 playerContent 取首个非预览集真实地址并探测。"""
-        eps = [ep for ep in str(url_group or "").split("#") if ep.strip()]
-        if not eps:
-            return None
-        chosen = eps[0]
-        for ep in eps:
-            name = ep.rsplit("$", 1)[0] if "$" in ep else ep
-            if not self._is_preview_label(name) and "音频" not in name:
-                chosen = ep
-                break
-        ep_id = chosen.rsplit("$", 1)[-1] if "$" in chosen else chosen
+    def _probe_one_line(self, spider, flag, url_group, deadline, ep_id=None):
+        """调子源 playerContent 取指定集 (或首个非预览集) 真实地址并探测。"""
+        if ep_id is None:
+            eps = [ep for ep in str(url_group or "").split("#") if ep.strip()]
+            if not eps:
+                return None
+            chosen = eps[0]
+            for ep in eps:
+                name = ep.rsplit("$", 1)[0] if "$" in ep else ep
+                if not self._is_preview_label(name) and "音频" not in name:
+                    chosen = ep
+                    break
+            ep_id = chosen.rsplit("$", 1)[-1] if "$" in chosen else chosen
         result = spider.playerContent(flag, ep_id, [])
         if not isinstance(result, dict):
             return None
@@ -2180,78 +2523,116 @@ class Spider(_BaseSpider):
             url = m.group(0)
         return self._probe_media_url(url, headers, deadline)
 
-    def _probe_lines(self, fname, code, flags, urls, preview_flags):
-        """每源至多探 3 条非预览线 -> {线序号: (宽,高,码率,已实探)}。"""
+    def _probe_candidates(self, fname, code, candidates, budget=None):
+        """全部非预览候选都探 (上限16) -> {候选key: (宽,高,码率,已实探)}。
+
+        排序先版本类再标记画质: LTX 集先探, 普通 4K 集后探 (选线
+        类优先, 普通画质再高也不抢 LTX)。join 切片 = 剩余预算/
+        剩余候选, 保证每个候选都被启动探测; 切片内没探完的后台
+        继续并写缓存/qmap, 本次选线用标记画质 (标未验), 下次打开
+        按实探值。旧版只探标记前 3 条, 第 4 条起真高画质永不入选。"""
         cache = getattr(self, "_quality_probe_cache", None)
         if cache is None:
             cache = self._quality_probe_cache = {}
         order = sorted(
-            (i for i in range(min(len(flags), len(urls)))
-             if not preview_flags[i]),
-            key=lambda i: (-self._line_quality_score(fname, flags[i], urls[i]), i))
-        probed = {}
-        todo = []
-        for i in order[:self._PROBE_MAX_LINES]:
-            hit = cache.get((fname, code.upper(), i))
+            (c for c in candidates
+             if not c["preview"] and not c["related"]),
+            key=lambda c: (c["cat"], -c["name_score"],
+                           c["flag_i"], c["ep_j"]))
+        probed, todo = {}, []
+        for cand in order[:self._PROBE_MAX_LINES]:
+            hit = cache.get((fname, code.upper(), cand["key"]))
             if hit:
-                probed[i] = hit
+                probed[cand["key"]] = hit
             else:
-                todo.append(i)
+                todo.append(cand)
         if not todo:
             return probed
         try:
             spider = self._load_spider(fname)
         except Exception:
             return probed
-        deadline = time.time() + self._PROBE_SOURCE_BUDGET
-        for i in todo:
-            remaining = deadline - time.time()
-            if remaining <= 0.5:
-                break
-            box = {}
+        deadline = time.time() + (self._PROBE_SOURCE_BUDGET
+                                  if budget is None else max(0.5, budget))
+        # 并行探 (每源至多 3 路): 顺序探 12 个集候选时, 加密清单
+        # 每条都要等 fetch 超时, 切片 join 累计烧满整个预算把展开
+        # 拖过 25s 总期限 (GetAV 实测单源 12.5s)。并行后总等待
+        # 只剩预算本身, 探不到的后台继续写缓存。
+        semaphore = threading.Semaphore(3)
+        boxes = {}
 
-            def run(idx=i, box=box):
+        def run(cand):
+            with semaphore:
                 try:
                     got = self._probe_one_line(
-                        spider, flags[idx], urls[idx],
-                        time.time() + self._PROBE_LINE_BUDGET)
+                        spider, cand["flag"], "",
+                        time.time() + self._PROBE_LINE_BUDGET,
+                        ep_id=cand["ep_id"])
                 except Exception:
                     got = None
-                if got and self._quality_tier(got[0], got[1]) > 0:
-                    box["got"] = got
-                    cache[(fname, code.upper(), idx)] = got
-                    # 后台晚到也更新 qmap: 下次打开按实探值排序/标注
-                    qmap = getattr(self, "_line_quality", None)
-                    if qmap is not None and got[3]:
-                        qmap[(fname, code.upper(), idx)] = (
-                            self._quality_tier(got[0], got[1]), True, got[2])
+            if got and self._quality_tier(got[0], got[1]) > 0:
+                boxes[cand["key"]] = got
+                cache[(fname, code.upper(), cand["key"])] = got
+                qmap = getattr(self, "_line_quality", None)
+                if qmap is not None and got[3]:
+                    qmap[(fname, code.upper(), cand["key"])] = (
+                        self._quality_tier(got[0], got[1]), True, got[2])
 
-            thread = threading.Thread(target=run, daemon=True)
+        threads = []
+        for cand in todo:
+            thread = threading.Thread(target=run, args=(cand,), daemon=True)
             thread.start()
-            thread.join(min(self._PROBE_LINE_BUDGET, remaining))
-            if box.get("got"):
-                probed[i] = box["got"]
+            threads.append(thread)
+        for thread in threads:
+            thread.join(max(0, deadline - time.time()))
+        probed.update(boxes)
         return probed
 
-    def _collapse_preferred(self, fname, expanded):
-        """优先五源只留一条: 画质分最高者, 同分取源内靠前者。
+    def _collapse_preferred(self, fname, expanded, code=""):
+        """多线结果只留一条: 先版本类 (LTX 集胜普通高画质), 再画质。
 
-        _expand_one_inner 已按线名+地址折叠过; 这里再按展示线名
-        折叠一次, 兜住旧缓存/外部注入的多线结果, 保证 cap 分配
-        前优先源恒为单线 (含它同时是 LTX 源的情况)。
-        """
+        _expand_one_inner 已折叠为单候选; 这里兜住旧缓存/外部注入
+        的多线结果, 保证 cap 分配前每源恒为单线。旧版只比画质,
+        普通 1080 会把 LTX 720 折掉。"""
         if not expanded or len(expanded) <= 1:
             return expanded
-        best = max(range(len(expanded)),
-                   key=lambda i: (self._line_quality_score(
-                       fname, expanded[i][0]), -i))
-        return [expanded[best]]
+        kept = [pair for pair in expanded
+                if not self._is_related_label(pair[0])]
+        if kept:
+            expanded = kept
+            if len(expanded) <= 1:
+                return expanded
+        line_cat = getattr(self, "_line_category", None) or {}
+        qmap = getattr(self, "_line_quality", None) or {}
+
+        def rank(i):
+            label, cand_key = expanded[i]
+            cat = line_cat.get((fname, str(code or "").upper(), cand_key))
+            if cat is None:
+                cat = self._version_category(label)
+            got = qmap.get((fname, str(code or "").upper(), cand_key))
+            q = got[0] if isinstance(got, (list, tuple)) and got else (
+                got or self._line_quality_score(fname, label))
+            return (cat, -q, i)
+        return [expanded[min(range(len(expanded)), key=rank)]]
 
     def _expand_one_inner(self, name, fname, code, key, expand_cache):
-        try:
-            vod = self._resolve_source_vod(fname, code)
-        except Exception:
+        # 搜索->详情封顶 (见 _EXPAND_RESOLVE_TIMEOUT): daemon 线程
+        # join 超时先放行, 后台继续写 vod 缓存供下次打开。
+        box = {}
+
+        def _resolve():
+            try:
+                box["vod"] = self._resolve_source_vod(fname, code)
+            except Exception:
+                box["vod"] = None
+
+        thread = threading.Thread(target=_resolve, daemon=True)
+        thread.start()
+        thread.join(self._resolve_timeout(fname))
+        if thread.is_alive():
             return None
+        vod = box.get("vod")
         if not vod:
             return None
         # 响应速度到此为止 (搜索->详情), 后面的画质探测不计入,
@@ -2266,62 +2647,75 @@ class Spider(_BaseSpider):
             return None
         preview_flags = [self._flag_is_preview(flags[i], urls[i])
                          for i in range(count)]
-        # 真实画质探测: 至多 3 条非预览线, 探不到回落线名标记 (未验)
+        cat_map = getattr(self, "_vod_category", None) or {}
+        vod_cat = cat_map.get(key)
+        if vod_cat is None:
+            vod_cat = min(self._version_category(vod.get(k))
+                          for k in ("vod_name", "vod_remarks", "vod_class",
+                                    "type_name", "vod_tag"))
+        candidates = self._line_candidates(
+            fname, flags, urls, preview_flags, vod_cat)
+        if not candidates:
+            return None
+        # 真实画质探测: 全部非预览候选, 预算随展开已耗时收紧
+        # (合计约 20s 封顶, 下限 3s)。
+        probe_budget = self._PROBE_SOURCE_BUDGET
+        if started:
+            probe_budget = min(probe_budget,
+                               max(3.0, 20.0 - (time.time() - started)))
         try:
-            probed = self._probe_lines(fname, code, flags, urls,
-                                       preview_flags)
+            probed = self._probe_candidates(
+                fname, code, candidates, budget=probe_budget)
         except Exception:
             probed = {}
         title_blob = " ".join(str(vod.get(k) or "") for k in
                               ("vod_name", "vod_remarks"))
 
-        def line_quality(i):
-            """-> (画质分, 已实探, 码率): 实探优先, 否则线名/标题标记。"""
-            got = probed.get(i)
+        def line_quality(cand):
+            """-> (画质分, 已实探, 码率): 实探优先, 否则集/线标记。"""
+            got = probed.get(cand["key"])
             if got and self._quality_tier(got[0], got[1]) > 0:
                 return self._quality_tier(got[0], got[1]), bool(got[3]), got[2]
-            score = self._line_quality_score(fname, flags[i], urls[i])
-            if score <= 0:
+            score = cand["name_score"]
+            if score <= 0 and cand["kind"] == "flag":
                 score = self._line_quality_score(fname, title_blob, "")
             return score, False, 0
-        if count == 1:
-            # 单线原本只显示源名; 只有预览时必须把「预览」标出来,
-            # 否则 JavDB 里看着和正片线没区别 (排序也靠这个标记降档)。
-            if preview_flags[0]:
-                line = flags[0].strip()
-                if not self._is_preview_label(line):
-                    line = "预览（非完整版）"
-                lines = [(name + "·" + line, 0)]
-            else:
-                lines = [(name, 0)]
+
+        def best_key(cand):
+            # 先非预览, 再版本类 (LTX 集胜普通 4K 集), 再画质
+            # (实探优先/码率), 最后源内原序。
+            q, verified, bw = line_quality(cand)
+            return (0 if (cand["preview"] or cand["related"]) else 1,
+                    -cand["cat"],
+                    0 if cand.get("segmented") else 1,
+                    q, 1 if verified else 0, bw,
+                    -cand["flag_i"], -cand["ep_j"])
+        best = max(candidates, key=best_key)
+        if best["kind"] == "ep":
+            label = name + "·" + (best["ep_name"] or best["flag"]
+                                  or ("线路%d" % (best["flag_i"] + 1)))
+        elif count == 1 and not best["preview"] and not best["related"]:
+            label = name
         else:
-            lines, seen = [], {}
-            for i in range(count):
-                line = flags[i].strip() or ("线路%d" % (i + 1))
-                if preview_flags[i] and not self._is_preview_label(line):
-                    line = line + "（预览）"
-                label = name + "·" + line
-                if label in seen:
-                    seen[label] += 1
-                    label = label + str(seen[label])
-                else:
-                    seen[label] = 1
-                lines.append((label, i))
-            # 每源只留最高画质一条 (ji 2026-12-18 每类 10 个源);
-            # 画质以实探为准, 同分实探优先、再比码率; 序号 i 保留
-            # 原线号, 点播 dyn idx 仍对得上; 预览垫底。
-            def best_key(i):
-                if preview_flags[i]:
-                    return (-10000, 0, 0, -i)
-                q, verified, bw = line_quality(i)
-                return (q, 1 if verified else 0, bw, -i)
-            best = max(range(count), key=best_key)
-            lines = [pair for pair in lines if pair[1] == best]
+            line = best["flag"] or ("线路%d" % (best["flag_i"] + 1))
+            if best["preview"] and not self._is_preview_label(line):
+                line = line + "（预览）" if count > 1 else "预览（非完整版）"
+            label = name + "·" + line
+        lines = [(label, best["key"])]
         qmap = getattr(self, "_line_quality", None)
         if qmap is None:
             qmap = self._line_quality = {}
-        for i in range(count):
-            qmap[(fname, code.upper(), i)] = line_quality(i)
+        line_cat = getattr(self, "_line_category", None)
+        if line_cat is None:
+            line_cat = self._line_category = {}
+        for cand in candidates:
+            qmap[(fname, code.upper(), cand["key"])] = line_quality(cand)
+            line_cat[(fname, code.upper(), cand["key"])] = cand["cat"]
+        if not best["preview"] and not best["related"]:
+            cat_all = getattr(self, "_vod_category", None)
+            if cat_all is None:
+                cat_all = self._vod_category = {}
+            cat_all[key] = best["cat"]
         expand_cache[key] = lines
         return lines
 
@@ -2333,18 +2727,18 @@ class Spider(_BaseSpider):
             return [(name, "播放$dyn:%s:%s:0" % (fname, code))]
         if not code or not sources:
             ordered = sorted(enumerate(sources),
-                               key=lambda pair: (self._preferred_index(pair[1][1]), pair[0]))
+                               key=lambda pair: self._schedule_key(pair[1][1], pair[0]))
             return [("[普通·画质未知] " + line[0], line[1])
                     for _, (name, fname) in ordered
                     for line in single(name, fname)][:10]
         results = {}
-        # 展开调度顺序: 优先五源先跑, 其余保持目录序。旧版按目录字母序
-        # 起线程+信号量排队, 排后的优先源 (如 supjav) 前面慢源 (CF
-        # 过盾可达 55s) 占满 5 个名额时根本轮不到, 25s 预算到点
-        # 只能回落补位, 再被 cap 10 截掉。
+        # 展开调度顺序: LTX/破解强源先跑 (首波占满 5 线程), 再
+        # 优先五源, 其余保持目录序。旧版优先五源先跑、强源按目录
+        # 序排在 13 名后, 冷缓存 25s 预算里被慢源饿死, 详情里一个
+        # LTX 都没有 (SNOS-334 实测), 第二次打开靠缓存才出现。
         schedule = [pair[1] for pair in sorted(
             enumerate(sources),
-            key=lambda pair: (self._preferred_index(pair[1][1]), pair[0]))]
+            key=lambda pair: self._schedule_key(pair[1][1], pair[0]))]
         # 不用 ThreadPoolExecutor: 映匣宿主给 executor 提交挂了请求所有权,
         # 详情返回后宿主 drain 会等未完成的 future, 25s 预算形同虚设,
         # 慢源能把详情拖到一分钟以上。daemon 线程不挂所有权, 超时先回
@@ -2411,10 +2805,15 @@ class Spider(_BaseSpider):
 
         def classify(name, fname):
             expanded = self._collapse_preferred(
-                fname, results.get((name, fname)))
+                fname, results.get((name, fname)), code)
             if expanded and not all(
-                    self._is_preview_label(label) for label, _ in expanded):
-                cat = cat_map.get((fname, code.upper()))
+                    self._is_preview_label(label)
+                    or self._is_related_label(label)
+                    for label, _ in expanded):
+                line_cat = getattr(self, "_line_category", None) or {}
+                cat = line_cat.get((fname, code.upper(), expanded[0][1]))
+                if cat is None:
+                    cat = cat_map.get((fname, code.upper()))
                 if cat is None:
                     cat = 0 if self._source_rank(fname, code) < 2 else 2
                 return cat, 0, expanded
@@ -2424,17 +2823,29 @@ class Spider(_BaseSpider):
         entries = []
         for idx, (name, fname) in enumerate(sources):
             cat, sink, expanded = classify(name, fname)
+            elapsed = elapsed_map.get((fname, code.upper()),
+                                      float("inf"))
+            # 沉底组里加载瞬间失败 (耗时约 0) 不得排第一: 真搜过
+            # 没找到/预览-only 的源耗时为实测秒数, 瞬间失败记 inf
+            # 沉到它们之后 (同组再按目录序)。
+            if sink and elapsed < 0.5:
+                elapsed = float("inf")
             entries.append({
                 "idx": idx, "name": name, "fname": fname, "cat": cat,
                 "sink": sink, "expanded": expanded,
                 "quality": quality_of(fname, expanded),
-                "elapsed": elapsed_map.get((fname, code.upper()),
-                                           float("inf")),
+                "elapsed": elapsed,
+                # 沉底组内强源/优先源的回落单线优先占位: 冷启动
+                # 强源超时沉底时别被普通沉底源挤出普通类 cap 10
+                # (javyw 实测被截), 至少留一条可点线; 正片组不用。
+                "sink_tier": self._schedule_key(fname, idx)[0]
+                if sink else 0,
             })
         # 类内: 真实画质高->低 (同分实探优先), 再响应速度快->慢
         entries.sort(key=lambda e: (e["cat"], e["sink"], -e["quality"][0],
                                     0 if e["quality"][1] else 1,
-                                    e["elapsed"], e["idx"]))
+                                    e["sink_tier"], e["elapsed"],
+                                    e["idx"]))
         lines, per_cat = [], [0, 0, 0]
         for e in entries:
             if per_cat[e["cat"]] >= 10:
@@ -2455,15 +2866,15 @@ class Spider(_BaseSpider):
             if e["expanded"]:
                 label, line_idx = e["expanded"][0]
                 lines.append((prefix + label,
-                              "播放$dyn:%s:%s:%d" % (e["fname"], code, line_idx)))
+                              "播放$dyn:%s:%s:%s" % (e["fname"], code, line_idx)))
             else:
                 lines.append((prefix + e["name"],
                               "播放$dyn:%s:%s:0" % (e["fname"], code)))
         return lines
-    def _play_dynamic(self, fname, code, idx=0):
+    def _play_dynamic(self, fname, code, idx=0, ep_idx=None):
         known = {"missav.py": self._play_missav, "Jable.py": self._play_jable, "18av.py": self._play_av18}
         # 已知源单线且未展开缓存时直连, 不必先通用搜索
-        if fname in known and idx == 0 and (fname, code.upper()) not in getattr(self, "_vod_cache", {}):
+        if fname in known and idx == 0 and ep_idx in (None, 0) and (fname, code.upper()) not in getattr(self, "_vod_cache", {}):
             return known[fname](code)
         try:
             spider = self._load_spider(fname)
@@ -2475,16 +2886,27 @@ class Spider(_BaseSpider):
             flags = str(vod.get("vod_play_from") or "").split("$$$")
             urls = str(vod.get("vod_play_url") or "").split("$$$")
             idx = min(max(idx, 0), min(len(flags), len(urls)) - 1)
-            first_ep = urls[idx].split("#")[0]
-            ep_id = first_ep.rsplit("$", 1)[-1] if "$" in first_ep else first_ep
+            eps = self._parse_episodes(urls[idx])
+            if ep_idx is not None:
+                # 集级候选 (如 GetAV uc-ltx_1080p 集) 必须播指定集;
+                # 集号对不上诚实报错, 不回落首集播错版本。
+                if not 0 <= ep_idx < len(eps):
+                    return {"parse": 0, "url": "", "header": {},
+                            "msg": fname + " 集号对不上, 请重新打开详情"}
+                ep_id = eps[ep_idx][1]
+            else:
+                chosen = next((e for e in eps
+                               if self._ep_usable(e[0], e[1])),
+                              eps[0] if eps else ("", "", ""))
+                ep_id = chosen[1]
             result = spider.playerContent(flags[idx], ep_id, [])
             if isinstance(result, dict) and result.get("url"):
                 return result
-            if fname in known and idx == 0:
+            if fname in known and idx == 0 and ep_idx in (None, 0):
                 return known[fname](code)
             return {"parse": 0, "url": "", "header": {}, "msg": fname + " 未取到播放地址"}
         except Exception as e:
-            if fname in known and idx == 0:
+            if fname in known and idx == 0 and ep_idx in (None, 0):
                 return known[fname](code)
             return {"parse": 0, "url": "", "header": {}, "msg": fname + " 播放失败: %s" % e}
 
