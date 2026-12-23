@@ -52,6 +52,16 @@
 # 夸克/115/百度 (ji 2026-12-17 定序, 串行试, 首个 pending 锁定;
 # UC 无已验证网页磁力接口, 跳过);
 # 阿里/123/天翼/139 无磁力离线接口, 不列。
+# 2026-12-23 搜索分类/排序 + 收藏同步 + 详情跳转 (ji): 搜索结果首屏
+# 带分类切换文件夹 (影片/演员/片商/导演/系列/番号/可播放/单体/可下载/
+# 含字幕/预览图, 网页 f=) 与排序 (相关度 sb=0/发布时间 sb=1/评分当前页
+# 本地重排), 前缀语法 演员:名 等、尾缀 |最新/|评分; 演员/导演走
+# credit 链接、片商/系列/类别走 vod_tag_ids 胶囊, 点开对应作品列表;
+# 详情新增「收藏同步」线: 想看/看过/收藏演员/系列/片商/导演/存入现有清单/新建
+# (系列/片商/导演端点无实证, 点选时抓实体页发现 collect 按钮才提交,
+# 已收藏 uncollect 不重复提交, 无按钮可见报错不猜路径)
+# 「映匣收藏」清单并存入, 写 ext cookie 账号, 结果 msg 弹窗, 表单
+# 发现失败可见报错不假成功。
 import base64
 import html as _html
 import json
@@ -451,8 +461,14 @@ class Spider(_BaseSpider):
             lid = tid.split("@", 1)[1]
             return self._list_page(self._host + "/users/list_detail?id=" + lid + "&page=" + str(page), page)
         # 文件夹点入: actor@/series@/maker@/tag@ 直接拼网页路径
+        if tid.startswith("search@"):
+            parts = tid[len("search@"):].split(":", 2)
+            if len(parts) == 3:
+                return self._search_page(parts[0], parts[1],
+                                         urllib.parse.unquote(parts[2]), page)
+            return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
         for prefix, base in (("actor@", "/actors/"), ("series@", "/series/"),
-                             ("maker@", "/makers/")):
+                             ("maker@", "/makers/"), ("director@", "/directors/")):
             if tid.startswith(prefix):
                 slug = tid.split("@", 1)[1]
                 if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
@@ -577,14 +593,92 @@ class Spider(_BaseSpider):
             self._host + path + "?" + urllib.parse.urlencode(params),
             page, cnsub=cnsub)
 
+    # 搜索分类 (网页 /search?f=, RSSHub/EmbySkin 实证): all 全部影片,
+    # actor 演員, maker 片商, director 導演, series 系列, code 番號,
+    # playable 可播放, single 單體, download 可下載, cnsub 字幕, preview 預覽圖。
+    # 排序 sb: 0 相关度, 1 发布时间; 评分网页无参数, 本地按当前页评分重排并标明。
+    _SEARCH_F = [("all", "影片"), ("actor", "演员"), ("maker", "片商"),
+                 ("director", "导演"), ("series", "系列"), ("code", "番号"),
+                 ("playable", "可播放"), ("single", "单体"),
+                 ("download", "可下载"), ("cnsub", "含字幕"), ("preview", "预览图")]
+    _SEARCH_PREFIX = {"影片": "all", "全部": "all", "演员": "actor", "女优": "actor",
+                      "片商": "maker", "厂商": "maker", "导演": "director",
+                      "系列": "series", "番号": "code", "可播放": "playable",
+                      "单体": "single", "可下载": "download", "字幕": "cnsub"}
+
+    def _parse_entities(self, page_html, kind):
+        plural = {"actor": "actors", "maker": "makers",
+                  "director": "directors", "series": "series"}[kind]
+        label = {"actor": "演员", "maker": "片商",
+                 "director": "导演", "series": "系列"}[kind]
+        out, seen = [], set()
+        for m in re.finditer(r'href="/%s/([A-Za-z0-9_-]+)"[^>]*>(.*?)</a>' % plural,
+                             page_html or "", re.S):
+            slug, chunk = m.group(1), m.group(2)
+            if slug in self._ZONE_SLUGS or slug in seen:
+                continue
+            name = _clean(chunk)
+            if not name:
+                continue
+            seen.add(slug)
+            pic_m = re.search(r'<img[^>]+(?:data-src|src)="([^"]+)"', chunk)
+            out.append({"vod_id": kind + "@" + slug, "vod_name": name,
+                        "vod_pic": _html.unescape(pic_m.group(1)) if pic_m else "",
+                        "vod_remarks": label, "vod_tag": "folder"})
+        return out
+
+    def _search_page(self, f, sb, keyword, page):
+        f = f if f in dict(self._SEARCH_F) else "all"
+        sb = sb if sb in ("0", "1", "rating") else "0"
+        params = {"q": keyword, "f": f, "page": str(page)}
+        if sb in ("0", "1"):
+            params["sb"] = sb
+        url = self._host + "/search?" + urllib.parse.urlencode(params)
+        page_html, _ = self._get_text(url)
+        if f in ("actor", "maker", "director", "series"):
+            items = self._parse_entities(page_html, f) or self._parse_list(page_html)
+        else:
+            items = self._parse_list(page_html)
+        if sb == "rating":
+            def score(it):
+                m = re.search(r"(\d+(?:\.\d+)?)\s*分", it.get("vod_remarks") or "")
+                return float(m.group(1)) if m else -1
+            items = sorted(items, key=score, reverse=True)
+        if page == 1:
+            switchers = []
+            for fv, label in self._SEARCH_F:
+                if fv != f:
+                    switchers.append({
+                        "vod_id": "search@%s:%s:%s" % (fv, sb, urllib.parse.quote(keyword)),
+                        "vod_name": "🔎 按%s搜「%s」" % (label, keyword),
+                        "vod_pic": "", "vod_remarks": "搜索分类", "vod_tag": "folder"})
+            for sv, label in (("0", "相关度"), ("1", "发布时间"), ("rating", "评分(当前页)")):
+                if sv != sb:
+                    switchers.append({
+                        "vod_id": "search@%s:%s:%s" % (f, sv, urllib.parse.quote(keyword)),
+                        "vod_name": "↕ 按%s排序「%s」" % (label, keyword),
+                        "vod_pic": "", "vod_remarks": "搜索排序", "vod_tag": "folder"})
+            items = switchers + items
+        return {"list": items, "page": page,
+                "pagecount": page + (1 if items else 0),
+                "limit": len(items), "total": len(items)}
+
     def searchContent(self, key, quick=False, pg=1):
         keyword = str(key or "").strip()
         page = max(1, int(pg or 1))
         if not keyword:
             return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
-        url = (self._host + "/search?q=" + urllib.parse.quote(keyword) +
-               "&f=all&page=" + str(page))
-        return self._list_page(url, page)
+        # 前缀语法: 演员:名 / 片商:名 / 系列:名 / 导演:名 / 番号:xx,
+        # 尾缀排序: 关键词|最新 / |相关度 / |评分
+        f, sb = "all", "0"
+        m = re.match(r"^([^:：]{2,4})[:：]\s*(.+)$", keyword)
+        if m and m.group(1) in self._SEARCH_PREFIX:
+            f, keyword = self._SEARCH_PREFIX[m.group(1)], m.group(2).strip()
+        m = re.match(r"^(.+?)[|｜]\s*(最新|发布时间|相关度|评分)\s*$", keyword)
+        if m:
+            keyword = m.group(1).strip()
+            sb = {"最新": "1", "发布时间": "1", "相关度": "0", "评分": "rating"}[m.group(2)]
+        return self._search_page(f, sb, keyword, page)
 
 
     @staticmethod
@@ -657,7 +751,7 @@ class Spider(_BaseSpider):
     # ---------- 详情 ----------
     def detailContent(self, ids):
         vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids).strip()
-        if vid.startswith(("list@", "actor@", "series@", "maker@", "tag@")):
+        if vid.startswith(("list@", "actor@", "series@", "maker@", "tag@", "director@", "search@")):
             return self.categoryContent(vid, 1, False, {})
         if not re.fullmatch(r"[A-Za-z0-9]{1,32}", vid):
             return {"list": []}
@@ -683,10 +777,30 @@ class Spider(_BaseSpider):
                 if n in info:
                     return _clean(info[n])
             return ""
-        actors = [_clean(a) for a in re.findall(r'href="/actors/[A-Za-z0-9]+"[^>]*>(.*?)</a>',
-                                                page_html, re.S)]
-        tags = [_clean(t) for t in re.findall(r'href="/tags\?[^"]*"[^>]*>(.*?)</a>',
-                                              page_html, re.S)]
+        def entity_links(plural):
+            out, seen = [], set()
+            for slug, chunk in re.findall(
+                    r'href="/%s/([A-Za-z0-9_-]+)"[^>]*>(.*?)</a>' % plural,
+                    page_html, re.S):
+                name = _clean(chunk)
+                if slug in self._ZONE_SLUGS or slug in seen or not name:
+                    continue
+                seen.add(slug); out.append((slug, name))
+            return out
+        actor_links = entity_links("actors")
+        director_links = entity_links("directors")
+        maker_links = entity_links("makers")
+        series_links = entity_links("series")
+        actors = [n for _, n in actor_links]
+        tag_links = []
+        for q, chunk in re.findall(r'href="/tags\?([^"]*)"[^>]*>(.*?)</a>',
+                                   page_html, re.S):
+            name = _clean(chunk)
+            if name and (q, name) not in tag_links:
+                tag_links.append((q, name))
+        tags = [n for _, n in tag_links]
+        # 存入清单弹窗里的现有清单 (id+名+是否已勾选), 收藏同步线用
+        user_lists = self._parse_save_list_form(page_html)[1]
         magnet_items = self._parse_magnets(page_html)
         magnets = len(magnet_items)
         magnet_login = (not magnet_items and "magnets-content" in page_html
@@ -735,6 +849,9 @@ class Spider(_BaseSpider):
                 "%d. %s" % (i + 1, r) for i, r in enumerate(clean))
         if magnet_items:
             content += "\n磁力网盘: 点选集后等约10秒看弹窗进度; 未下完再点同一集续查; 容量不足会明确提示。"
+        content += ("\n收藏同步: 切到「收藏同步」线点选集即推送到 JavDB 账号"
+                    "(想看/看过/收藏演员/系列/片商/导演/存入清单), 结果看弹窗提示; 需 ext 已填 cookie。"
+                    "演员/导演名可点开其作品列表, 片商/系列/类别胶囊可点开对应列表。")
         content_bits = [content]
         sources = self._play_sources()
         lines = self._expanded_lines(sources, code)
@@ -747,6 +864,48 @@ class Spider(_BaseSpider):
                 label = label.replace("$", " ").replace("#", " ")
                 eps.append("%s$%s|javdb_size=%d" % (label, it["uri"], int(it["size_bytes"] or 0)))
             lines = lines + [("磁力网盘", "#".join(eps))]
+        # 收藏同步线: 点集即写账号 (playerContent sync:), 结果 msg 弹窗
+        sync_eps = ["加入想看$sync:want:" + vid,
+                    "标记看过$sync:watched:" + vid]
+        for slug, name in actor_links[:8]:
+            sync_eps.append(("收藏演员 " + name.replace("$", " ").replace("#", " "))
+                            + "$sync:actor:" + slug + ":" + vid)
+        for kind, label, links in (("series", "收藏系列", series_links),
+                                   ("maker", "收藏片商", maker_links),
+                                   ("director", "收藏导演", director_links)):
+            for slug, name in links[:4]:
+                sync_eps.append((label + " " + name.replace("$", " ").replace("#", " "))
+                                + "$sync:" + kind + ":" + slug + ":" + vid)
+        for lid, lname, checked in user_lists[:20]:
+            sync_eps.append((("已在清单 " if checked else "存入清单 ") +
+                             lname.replace("$", " ").replace("#", " "))
+                            + "$sync:list:" + vid + ":" + lid)
+        # 可建多个清单: 预设名 + 按系列/演员自动命名 (映匣无文字输入)
+        new_names = ["映匣收藏", "映匣收藏2", "映匣收藏3"]
+        for _slug, nm in series_links[:1] + actor_links[:1]:
+            nm = nm.replace("$", " ").replace("#", " ").strip()[:40]
+            if nm and nm not in new_names:
+                new_names.append(nm)
+        for nm in new_names:
+            sync_eps.append(("新建清单「" + nm + "」并存入$sync:newlist:" + vid
+                             + ":" + urllib.parse.quote(nm, safe="")))
+        lines = lines + [("收藏同步", "#".join(sync_eps))]
+        def credit(kind, links, fallback=""):
+            parts = []
+            for slug, name in links:
+                parts.append('[a=cr:{"id":"%s@%s","name":"%s"}/]%s[/a]'
+                             % (kind, slug, name.replace('"', ""), name))
+            return ", ".join(parts) or fallback
+        tag_ids = []
+        for kind, links in (("maker", maker_links), ("series", series_links)):
+            for slug, name in links:
+                if ":" not in name and "," not in name:
+                    tag_ids.append("%s:%s@%s" % (name, kind, slug))
+        for q, name in tag_links:
+            if ":" not in name and "," not in name:
+                tag_ids.append("%s:tag@%s" % (name, q))
+        class_names = list(dict.fromkeys(
+            [n for _, n in maker_links] + [n for _, n in series_links] + tags))
         vod = {
             "vod_id": vid,
             "vod_name": title,
@@ -754,9 +913,10 @@ class Spider(_BaseSpider):
             "vod_remarks": code,
             "vod_year": field("日期")[:4],
             "vod_area": "",
-            "vod_actor": ", ".join(dict.fromkeys(a for a in actors if a)),
-            "vod_director": field("導演", "导演"),
-            "vod_class": ", ".join(dict.fromkeys(t for t in tags if t)),
+            "vod_actor": credit("actor", actor_links),
+            "vod_director": credit("director", director_links, field("導演", "导演")),
+            "vod_class": ", ".join(class_names),
+            "vod_tag_ids": ",".join(tag_ids),
             "vod_content": content_bits[0],
             "vod_play_from": "$$$".join(name for name, _ in lines),
             "vod_play_url": "$$$".join(ep for _, ep in lines),
@@ -771,6 +931,8 @@ class Spider(_BaseSpider):
                 idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
                 ep_idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None
                 return self._play_dynamic(parts[1], parts[2], idx, ep_idx)
+        if raw.startswith("sync:"):
+            return self._sync_action(raw[5:])
         if raw.lower().startswith(("magnet:", "ed2k:")):
             size = 0
             if "|javdb_size=" in raw:
@@ -778,6 +940,243 @@ class Spider(_BaseSpider):
                 size = int(tail) if tail.strip().isdigit() else 0
             return self._play_magnet(raw, size)
         return {"parse": 0, "url": "", "header": {}, "msg": "无播放线"}
+
+    # ---------- 收藏同步 (写 ji 账号, ext cookie 会话) ----------
+    # 接口实证 (EmbySkin 源码): 演员收藏 POST /actors/<slug>/collect,
+    # 想看 POST /v/<id>/reviews/want_to_watch, 看过 POST /v/<id>/reviews
+    # video_review[status]=watched; 均带 authenticity_token + X-CSRF-Token。
+    # 存入清单/新建清单走详情页原生弹窗表单发现 (action/隐藏字段/复选框
+    # 从 HTML 解析, 不猜端点); 表单不存在就可见报错, 不假成功。
+    @staticmethod
+    def _csrf(page_html):
+        m = re.search(r'name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)', page_html or "") or \
+            re.search(r'content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token', page_html or "") or \
+            re.search(r'name=["\']authenticity_token["\'][^>]+value=["\']([^"\']+)', page_html or "")
+        return _html.unescape(m.group(1)) if m else ""
+
+    @staticmethod
+    def _parse_save_list_form(page_html):
+        """回 (form dict|None, [(list_id, 名, 已勾选)]); form 含 action/隐藏字段/复选框名。"""
+        lists = []
+        for fm in re.finditer(r'<form[^>]+action=["\']([^"\']*)["\'][^>]*>(.*?)</form>',
+                              page_html or "", re.S | re.I):
+            action, body = _html.unescape(fm.group(1)), fm.group(2)
+            boxes = []
+            for im in re.finditer(r'<input[^>]+type=["\']checkbox["\'][^>]*>', body, re.I):
+                tag = im.group(0)
+                nm = re.search(r'name=["\']([^"\']+)', tag)
+                vm = re.search(r'value=["\']([^"\']+)', tag)
+                if nm and vm and "list" in nm.group(1):
+                    boxes.append((nm.group(1), _html.unescape(vm.group(1)),
+                                  bool(re.search(r'\bchecked\b', tag))))
+            if not boxes:
+                continue
+            hidden = []
+            for im in re.finditer(r'<input[^>]+type=["\']hidden["\'][^>]*>', body, re.I):
+                nm = re.search(r'name=["\']([^"\']+)', im.group(0))
+                vm = re.search(r'value=["\']([^"\']*)', im.group(0))
+                if nm:
+                    hidden.append((nm.group(1), _html.unescape(vm.group(1)) if vm else ""))
+            labels = {}
+            for lm in re.finditer(r'<label[^>]*>(.*?)</label>', body, re.S):
+                chunk = lm.group(1)
+                vm = re.search(r'value=["\']([^"\']+)', chunk)
+                name = _clean(re.sub(r'<input[^>]*>', '', chunk))
+                if vm and name:
+                    labels[_html.unescape(vm.group(1))] = name
+            for _n, val, checked in boxes:
+                lists.append((val, labels.get(val, val), checked))
+            return {"action": action, "hidden": hidden,
+                    "box_name": boxes[0][0], "boxes": boxes}, lists
+        return None, lists
+
+    @staticmethod
+    def _parse_new_list_form(page_html):
+        for fm in re.finditer(r'<form[^>]+action=["\']([^"\']*)["\'][^>]*>(.*?)</form>',
+                              page_html or "", re.S | re.I):
+            action, body = _html.unescape(fm.group(1)), fm.group(2)
+            if "list" not in action:
+                continue
+            tm = re.search(r'<input[^>]+type=["\']text["\'][^>]*name=["\']([^"\']+)', body, re.I) or \
+                re.search(r'<input[^>]+name=["\']([^"\']*(?:name|title)[^"\']*)["\'][^>]*>', body, re.I)
+            if not tm:
+                continue
+            hidden = []
+            for im in re.finditer(r'<input[^>]+type=["\']hidden["\'][^>]*>', body, re.I):
+                nm = re.search(r'name=["\']([^"\']+)', im.group(0))
+                vm = re.search(r'value=["\']([^"\']*)', im.group(0))
+                if nm:
+                    hidden.append((nm.group(1), _html.unescape(vm.group(1)) if vm else ""))
+            return {"action": action, "hidden": hidden, "name_field": tm.group(1)}
+        return None
+
+    @staticmethod
+    def _parse_collect_action(page_html, plural, slug):
+        """实体页收藏按钮发现: 回 ('collect'|'uncollect', path) 或 (None, '')。
+        系列/片商/导演收藏端点无公开源码实证, 不猜 /<plural>/<slug>/collect:
+        只认实体页 HTML 里真实出现的 collect/uncollect 链接或表单 action
+        (演员页实证结构 <a id=button-collect-actor href=/actors/<slug>/collect>)。"""
+        pat = r'["\'](/(?:%s)/%s/(uncollect|collect))["\']' % (
+            re.escape(plural), re.escape(slug))
+        found = {}
+        for path, action in re.findall(pat, page_html or ""):
+            found.setdefault(action, path)
+        if "collect" in found:
+            return "collect", found["collect"]
+        if "uncollect" in found:
+            return "uncollect", found["uncollect"]
+        return None, ""
+
+    def _post_form(self, url, pairs, referer):
+        """POST 表单 (pairs 可重复键)。回 (code, text)。宿主优先, 重复键走 requests。"""
+        headers = {"User-Agent": UA, "Referer": referer, "Origin": self._host,
+                   "X-Requested-With": "XMLHttpRequest",
+                   "Accept": "*/*;q=0.5, text/javascript, application/javascript",
+                   "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+        if getattr(self, "_cookie", ""):
+            headers["Cookie"] = self._cookie
+        csrf = dict(pairs).get("authenticity_token", "")
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        keys = [k for k, _ in pairs]
+        net = getattr(self, "net", None)
+        if net is not None and len(set(keys)) == len(keys):
+            try:
+                r = net.req(url, {"headers": headers, "cookie": True, "timeout": 30000,
+                                  "method": "post", "postType": "form",
+                                  "data": {k: str(v) for k, v in pairs}})
+                if isinstance(r, dict):
+                    text = r.get("content") or ""
+                    if isinstance(text, bytes):
+                        text = text.decode("utf-8", "ignore")
+                    return int(r.get("code") or 0), text
+            except Exception:
+                pass
+        try:
+            import requests
+            r = requests.post(url, headers=headers, data=pairs, timeout=20,
+                              allow_redirects=False)
+            return r.status_code, r.text or ""
+        except Exception as e:
+            return 0, str(e)
+
+    def _sync_result(self, code, text, ok_msg):
+        if code in (200, 201, 204, 302, 303) and not re.search(
+                r"sign_in|請先登入|请先登录", text or ""):
+            return {"parse": 0, "url": "", "header": {}, "msg": "✅ " + ok_msg}
+        if code in (401, 403) or re.search(r"sign_in|請先登入|请先登录", text or ""):
+            msg = "同步失败: 登录态失效, 请重新抓 cookie 填回 ext 后重试"
+        else:
+            msg = "同步失败: JavDB 回 HTTP %s, 稍后重试这一集" % code
+        return {"parse": 0, "url": "", "header": {}, "msg": msg}
+
+    def _sync_action(self, spec):
+        parts = spec.split(":")
+        kind = parts[0] if parts else ""
+        if not getattr(self, "_cookie", ""):
+            return {"parse": 0, "url": "", "header": {},
+                    "msg": "收藏同步需登录: ext 里还没有 cookie, 填好后重试"}
+        vid = parts[1] if kind in ("want", "watched", "list", "newlist") and len(parts) > 1 else \
+            (parts[2] if kind in ("actor", "series", "maker", "director")
+             and len(parts) > 2 else "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", vid or ""):
+            return {"parse": 0, "url": "", "header": {}, "msg": "同步失败: 影片 id 无效"}
+        detail_url = self._host + "/v/" + vid
+        page_html, _ = self._get_text(detail_url)
+        csrf = self._csrf(page_html)
+        if not csrf:
+            return {"parse": 0, "url": "", "header": {},
+                    "msg": "同步失败: 详情页没拿到 CSRF (可能未登录或被盾), 重进详情再点"}
+        if kind == "want":
+            code, text = self._post_form(detail_url + "/reviews/want_to_watch",
+                                         [("authenticity_token", csrf)], detail_url)
+            return self._sync_result(code, text, "已加入想看, 账号「想看」里可见")
+        if kind == "watched":
+            code, text = self._post_form(
+                detail_url + "/reviews",
+                [("authenticity_token", csrf), ("video_review[status]", "watched"),
+                 ("video_review[score]", ""), ("video_review[content]", "")], detail_url)
+            return self._sync_result(code, text, "已标记看过, 账号「看过」里可见")
+        if kind == "actor":
+            slug = parts[1]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", slug):
+                return {"parse": 0, "url": "", "header": {}, "msg": "同步失败: 演员 id 无效"}
+            code, text = self._post_form(self._host + "/actors/" + slug + "/collect",
+                                         [("authenticity_token", csrf)], detail_url)
+            return self._sync_result(code, text, "已收藏该演员, 账号收藏演员里可见")
+        if kind in ("series", "maker", "director"):
+            plural = {"series": "series", "maker": "makers",
+                      "director": "directors"}[kind]
+            label = {"series": "系列", "maker": "片商", "director": "导演"}[kind]
+            slug = parts[1]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", slug):
+                return {"parse": 0, "url": "", "header": {},
+                        "msg": "同步失败: %s id 无效" % label}
+            entity_url = self._host + "/" + plural + "/" + slug
+            entity_html, _ = self._get_text(entity_url)
+            action, path = self._parse_collect_action(entity_html, plural, slug)
+            if action == "uncollect":
+                return {"parse": 0, "url": "", "header": {},
+                        "msg": "✅ 该%s已在账号收藏里, 不重复提交" % label}
+            if action != "collect":
+                return {"parse": 0, "url": "", "header": {},
+                        "msg": ("收藏%s失败: %s页上没找到收藏按钮 "
+                                "(JavDB 网页可能不支持收藏%s, 或未登录), "
+                                "没有提交任何请求" % (label, label, label))}
+            ecsrf = self._csrf(entity_html) or csrf
+            code, text = self._post_form(self._host + path,
+                                         [("authenticity_token", ecsrf)],
+                                         entity_url)
+            return self._sync_result(
+                code, text, "已收藏该%s, 账号收藏%s里可见" % (label, label))
+        if kind in ("list", "newlist"):
+            form, lists = self._parse_save_list_form(page_html)
+            target = parts[2] if kind == "list" and len(parts) > 2 else ""
+            if kind == "newlist":
+                list_name = (urllib.parse.unquote(parts[2])[:40].strip()
+                             if len(parts) > 2 else "") or "映匣收藏"
+                existing = [lid for lid, name, _c in lists if name == list_name]
+                if existing:
+                    target = existing[0]
+                else:
+                    nf = self._parse_new_list_form(page_html)
+                    if not nf:
+                        return {"parse": 0, "url": "", "header": {},
+                                "msg": "新建清单失败: 详情页未找到新建清单表单, 先在网页建好清单再回来存入"}
+                    pairs = list(nf["hidden"]) + [(nf["name_field"], list_name)]
+                    if not dict(pairs).get("authenticity_token"):
+                        pairs.append(("authenticity_token", csrf))
+                    action = nf["action"]
+                    if action.startswith("/"):
+                        action = self._host + action
+                    code, text = self._post_form(action, pairs, detail_url)
+                    res = self._sync_result(code, text, "已新建清单「%s」" % list_name)
+                    if "✅" not in res["msg"]:
+                        return res
+                    page_html, _ = self._get_text(detail_url)
+                    csrf = self._csrf(page_html) or csrf
+                    form, lists = self._parse_save_list_form(page_html)
+                    got = [lid for lid, name, _c in lists if name == list_name]
+                    if not got:
+                        return {"parse": 0, "url": "", "header": {},
+                                "msg": "清单已建但详情页还没刷出, 重进详情点「存入清单 %s」" % list_name}
+                    target = got[0]
+            if not form:
+                return {"parse": 0, "url": "", "header": {},
+                        "msg": "存入清单失败: 详情页未找到存入清单表单 (可能未登录), 重进详情再点"}
+            pairs = list(form["hidden"])
+            if not dict(pairs).get("authenticity_token"):
+                pairs.append(("authenticity_token", csrf))
+            for _n, val, checked in form["boxes"]:
+                if checked or val == target:
+                    pairs.append((form["box_name"], val))
+            action = form["action"]
+            if action.startswith("/"):
+                action = self._host + action
+            name = next((n for lid, n, _c in lists if lid == target), target)
+            code, text = self._post_form(action, pairs, detail_url)
+            return self._sync_result(code, text, "已存入清单「%s」" % name)
+        return {"parse": 0, "url": "", "header": {}, "msg": "未知同步动作"}
 
     # ---------- 磁力解析 + 网盘离线 ----------
     @staticmethod
@@ -1022,6 +1421,121 @@ class Spider(_BaseSpider):
         enc = cls._aes128_cbc_encrypt(key, key, raw)
         return base64.b64encode((14100).to_bytes(2, "big") + enc).decode()
 
+    # 115 云播/复用 (2026-12-21 对照 AVDB-Rex v1.2.0 机制补):
+    # 提交前先按 info_hash 查已有离线任务 (完成直接播/进行中 pending,
+    # 不重复提交烧额度); add_task 回任务已存在 (errno 10008) 同样恢复
+    # 已有任务; 任务列表多页查; 完成文件经 get_info/目录深层定位;
+    # 播放先 files/video 云播 HLS (转码流畅), 失败回落 proapi
+    # chrome/downurl 加密取原画直链 (pickcode RSA 加密信封, 公开
+    # 115 协议常量), 再回落旧明文 downurl。登录态仍读映匣
+    # ENV/cloudDrive 的 pan115_cookie, 不要求用户另填 Cookie。
+    _P115_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 "
+                "115Browser/36.0.0 Chromium/125.0")
+    _P115_MOD = int("8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b8602136477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad6338c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f10a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683", 16)
+    _P115_KTS = [240,229,105,174,191,220,191,138,26,69,232,190,125,166,115,184,222,143,231,196,69,218,134,196,155,100,139,20,106,180,241,170,56,1,53,158,38,105,44,134,0,107,79,165,54,52,98,166,42,150,104,24,242,74,253,189,107,151,143,77,143,137,19,183,108,142,147,237,14,13,72,62,215,47,136,216,254,254,126,134,80,149,79,209,235,131,38,52,219,102,123,156,126,157,122,129,50,234,182,51,222,58,169,89,52,102,59,170,186,129,96,72,185,213,129,156,248,108,132,119,255,84,120,38,95,190,232,30,54,159,52,128,92,69,44,155,118,213,27,143,204,195,184,245]
+
+    @staticmethod
+    def _115_hash(uri):
+        m = re.search(r"btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})", uri or "")
+        if not m:
+            m2 = re.search(r"^ed2k://\|file\|[^|]*\|\d+\|([0-9a-fA-F]{32})\|", uri or "")
+            return m2.group(1).lower() if m2 else ""
+        h = m.group(1)
+        if len(h) == 40:
+            return h.lower()
+        try:
+            return base64.b32decode(h.upper()).hex()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _115_xor(src, key):
+        out = bytearray(len(src))
+        i = len(src) & 3
+        for j in range(i):
+            out[j] = src[j] ^ key[j]
+        pos = i
+        while pos < len(src):
+            for k in range(pos, min(pos + len(key), len(src))):
+                out[k] = src[k] ^ key[k - pos]
+            pos += len(key)
+        return bytes(out)
+
+    @classmethod
+    def _115_encrypt(cls, text):
+        data = text.encode()
+        step1 = cls._115_xor(data, bytes([0x8d, 0xa5, 0xa5, 0x8d]))
+        inner = cls._115_xor(step1[::-1], bytes(
+            [0x78, 0x06, 0xad, 0x4c, 0x33, 0x86, 0x5d, 0x18, 0x4c, 0x01, 0x3f, 0x46]))
+        xor_text = bytes(16) + inner
+        cipher = bytearray()
+        for off in range(0, max(1, len(xor_text)), 117):
+            chunk = xor_text[off:off + 117]
+            block = bytearray(128)
+            for j in range(1, 127 - len(chunk)):
+                block[j] = 0x02
+            block[128 - len(chunk):] = chunk
+            cipher += pow(int.from_bytes(block, "big"), 65537,
+                          cls._P115_MOD).to_bytes(128, "big")
+        return base64.b64encode(bytes(cipher)).decode()
+
+    @classmethod
+    def _115_decrypt(cls, b64):
+        raw = base64.b64decode(b64)
+        data = bytearray()
+        for off in range(0, len(raw), 128):
+            chunk = raw[off:off + 128]
+            b = pow(int.from_bytes(chunk, "big"), 65537, cls._P115_MOD)
+            bb = b.to_bytes((b.bit_length() + 7) // 8 or 1, "big")
+            zi = bb.find(b"\x00")
+            data += bb[zi + 1:] if zi >= 0 else bb
+        key = bytearray(12)
+        length, index = 12 * 11, 0
+        for i in range(12):
+            x = (data[i] + cls._P115_KTS[index]) & 0xff
+            key[i] = cls._P115_KTS[length] ^ x
+            length -= 12
+            index += 12
+        tmp = cls._115_xor(bytes(data[16:]), bytes(key))
+        return cls._115_xor(tmp[::-1], bytes([0x8d, 0xa5, 0xa5, 0x8d])).decode(
+            "utf-8", "replace")
+
+    def _115_find_task(self, cookie, hdr, uid, sign, tm, info_hash):
+        if not info_hash:
+            return None
+        for page in range(1, 6):
+            try:
+                _, lst = self._drive_req(
+                    "POST", "https://115.com/web/lixian/?ct=lixian&ac=task_lists",
+                    cookie, data={"page": str(page), "uid": uid,
+                                  "sign": sign, "time": tm},
+                    referer="https://115.com/?cid=0&offset=0&mode=wangpan",
+                    extra=hdr)
+            except Exception:
+                return None
+            tasks = lst.get("tasks") or []
+            for t in tasks:
+                if str(t.get("info_hash") or "").lower() == info_hash:
+                    return t
+                if ("btih:" + info_hash) in str(t.get("url") or "").lower():
+                    return t
+            if not tasks or page >= int(lst.get("page_count") or 1):
+                break
+        return None
+
+    def _115_task_result(self, task, cookie):
+        status = int(task.get("status") or 0)
+        if status == 2 or float(task.get("percentDone") or 0) >= 100:
+            return self._115_direct(task, cookie)
+        if status in (-1, 3):
+            return {"msg": "115 离线任务已失败 (无源/被屏蔽), 请到 115 "
+                           "离线列表删除该任务后重试, 或换一条磁力"}
+        return {"pending": True,
+                "msg": "115 离线下载中, 进度 %s%%。关掉弹窗, 过一会再点"
+                       "同一集查看进度/续播 (不会重复提交)"
+                       % task.get("percentDone", "?")}
+
     def _magnet_115(self, uri, cookie, _name="115"):
         hdr = {"Origin": "https://115.com",
                "X-Requested-With": "XMLHttpRequest"}
@@ -1043,59 +1557,123 @@ class Spider(_BaseSpider):
             _, up = self._drive_req("GET", "https://proapi.115.com/app/uploadinfo",
                                     cookie, referer="https://115.com/", extra=hdr)
             uid = str(up.get("user_id") or (up.get("data") or {}).get("user_id") or "")
+        info_hash = self._115_hash(uri)
+        existing = self._115_find_task(cookie, hdr, uid, sign, tm, info_hash)
+        if existing is not None:
+            return self._115_task_result(existing, cookie)
         _, added = self._drive_req(
             "POST", "https://115.com/web/lixian/?ct=lixian&ac=add_task_url", cookie,
             data={"url": uri, "wp_path_id": "0", "uid": uid, "sign": sign, "time": tm},
             referer="https://115.com/?cid=0&offset=0&mode=wangpan", extra=hdr)
-        info_hash = str(added.get("info_hash") or "").lower()
+        info_hash = str(added.get("info_hash") or "").lower() or info_hash
         for r in (added.get("result") or []):
             info_hash = info_hash or str(r.get("info_hash") or "").lower()
         if not added.get("state") and not info_hash:
-            err = str(added.get("error_msg") or added.get("errno") or added)[:160]
+            err = str(added.get("error_msg") or added.get("error")
+                      or added.get("errno") or added)[:160]
+            if str(added.get("errno")) == "10008" or re.search(
+                    r"任务已存在|重复的链接|task.{0,12}exist", err, re.I):
+                task = self._115_find_task(cookie, hdr, uid, sign, tm,
+                                           self._115_hash(uri))
+                if task is not None:
+                    return self._115_task_result(task, cookie)
+                return {"pending": True,
+                        "msg": "115 任务已存在但列表未匹配到, 过一会再点同一集续播"}
             if re.search(r"space|容量|空间|quota", err, re.I):
                 err = "115 容量不足或离线空间已满: " + err
             return {"msg": "115 离线添加失败: " + err}
         deadline = time.time() + 12
         while True:
-            _, lst = self._drive_req(
-                "POST", "https://115.com/web/lixian/?ct=lixian&ac=task_lists", cookie,
-                data={"page": "1", "uid": uid, "sign": sign, "time": tm},
-                referer="https://115.com/?cid=0&offset=0&mode=wangpan", extra=hdr)
-            task = None
-            for t in (lst.get("tasks") or []):
-                if info_hash and str(t.get("info_hash") or "").lower() == info_hash:
-                    task = t
-                    break
+            task = self._115_find_task(cookie, hdr, uid, sign, tm, info_hash)
             if task is not None:
-                status = int(task.get("status") or 0)
-                if status == 2 or float(task.get("percentDone") or 0) >= 100:
-                    return self._115_direct(task, cookie)
-                if status in (-1, 3):
-                    return {"msg": "115 离线失败 (无源/被屏蔽), 换一条磁力试"}
-                if time.time() >= deadline:
-                    return {"pending": True,
-                            "msg": "115 离线下载中, 进度 %s%%。关掉弹窗, 过一会再点同一集查看进度/续播"
-                                   % task.get("percentDone", "?")}
+                got = self._115_task_result(task, cookie)
+                if not got.get("pending") or time.time() >= deadline:
+                    return got
             elif time.time() >= deadline:
                 return {"pending": True, "msg": "已推到 115 离线 (任务列表未匹配到该磁力)。关掉弹窗, 过一会再点同一集查看进度"}
             time.sleep(3)
 
-    def _115_direct(self, task, cookie):
-        file_id = str(task.get("file_id") or "")
+    def _115_pick(self, task, cookie):
         pick = str(task.get("pick_code") or "")
-        if not pick and file_id:
-            _, lst = self._drive_req(
-                "GET", "https://webapi.115.com/files?aid=1&cid=" + file_id +
-                "&offset=0&limit=100&show_dir=1", cookie, referer="https://115.com/")
-            vids = [f for f in (lst.get("data") or [])
-                    if str(f.get("ico") or "").lower() in
-                    ("mp4", "mkv", "avi", "mov", "wmv", "ts", "m4v")]
+        if pick:
+            return pick
+        file_id = str(task.get("file_id") or "")
+        exts = ("mp4", "mkv", "avi", "mov", "ts", "m2ts", "webm", "wmv",
+                "rmvb", "flv", "mpg", "mpeg", "m4v")
+        def vid_pick(items):
+            vids = [f for f in (items or []) if f.get("fid") and
+                    str(f.get("n") or "").rsplit(".", 1)[-1].lower() in exts]
             vids.sort(key=lambda f: -int(f.get("s") or 0))
-            if vids:
-                pick = str(vids[0].get("pc") or "")
+            return str(vids[0].get("pc") or "") if vids else ""
+        if file_id:
+            try:
+                _, info = self._drive_req(
+                    "GET", "https://webapi.115.com/files/get_info?fid=" + file_id,
+                    cookie, referer="https://115.com/")
+                recs = info.get("data") if isinstance(info.get("data"), list) else []
+                pick = vid_pick(recs)
+                if pick:
+                    return pick
+            except Exception:
+                pass
+            for cid in (file_id, str(task.get("wp_path_id") or "")):
+                if not cid:
+                    continue
+                try:
+                    _, lst = self._drive_req(
+                        "GET", "https://webapi.115.com/files?aid=1&cid=" + cid +
+                        "&offset=0&limit=100&show_dir=1&format=json",
+                        cookie, referer="https://115.com/")
+                    pick = vid_pick(lst.get("data"))
+                    if pick:
+                        return pick
+                except Exception:
+                    pass
+        return ""
+
+    def _115_direct(self, task, cookie):
+        pick = self._115_pick(task, cookie)
         if not pick:
-            return {"msg": "115 离线完成但没找到视频文件 pick_code"}
-        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+            return {"msg": "115 离线完成但没定位到视频文件 (可能被移动/改名), "
+                           "请到 115 云下载目录直接播放"}
+        ua = self._P115_UA
+        # 云播优先: 115 转码 HLS, 流畅且不吃原画直链限制
+        try:
+            _, v = self._drive_req(
+                "GET", "https://webapi.115.com/files/video?pickcode=" + pick,
+                cookie, ua=ua, referer="https://115.com/")
+            if v.get("state") and v.get("video_url"):
+                return {"url": str(v["video_url"]),
+                        "header": {"User-Agent": ua,
+                                   "Referer": "https://115.com/",
+                                   "Cookie": cookie}}
+        except Exception:
+            pass
+        # 原画直链: 加密 downurl (AVDB 同形), auth_cookie 一并带回
+        try:
+            enc = self._115_encrypt(json.dumps({"pickcode": pick}))
+            _, down = self._drive_req(
+                "POST", "https://proapi.115.com/app/chrome/downurl?t=%d"
+                % int(time.time()), cookie, data={"data": enc},
+                ua=ua, referer="https://115.com/")
+            if down.get("state") and isinstance(down.get("data"), str):
+                dec = json.loads(self._115_decrypt(down["data"]))
+                for node in (dec or {}).values():
+                    if not isinstance(node, dict):
+                        continue
+                    u = node.get("url")
+                    url = u.get("url") if isinstance(u, dict) else u
+                    if url:
+                        header = {"User-Agent": ua,
+                                  "Referer": "https://115.com/"}
+                        auth = node.get("auth_cookie") or (
+                            u.get("auth_cookie") if isinstance(u, dict) else None)
+                        if isinstance(auth, dict) and auth.get("name"):
+                            header["Cookie"] = "%s=%s" % (auth["name"],
+                                                          auth.get("value", ""))
+                        return {"url": str(url), "header": header}
+        except Exception:
+            pass
         _, down = self._drive_req(
             "POST", "https://proapi.115.com/app/chrome/downurl", cookie,
             data={"pick_code": pick}, ua=ua, referer="https://115.com/")
@@ -1103,7 +1681,8 @@ class Spider(_BaseSpider):
         url = ((node.get("url") or {}).get("url") if isinstance(node.get("url"), dict)
                else node.get("url")) or ""
         if not url:
-            return {"msg": "115 取直链失败: " + str(down)[:120]}
+            return {"msg": "115 取链失败 (云播 HLS 与原画直链均不可用): "
+                           + str(down)[:120]}
         return {"url": url, "header": {"User-Agent": ua, "Referer": "https://115.com/"}}
 
     def _magnet_quark_uc(self, uri, cookie, name):
