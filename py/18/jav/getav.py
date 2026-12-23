@@ -6,7 +6,7 @@ import zlib
 import html as html_mod
 import urllib.parse
 
-TIMEOUT_MS = 0X1F40
+TIMEOUT_MS = 15000  # 展开时搜索+详情两次请求, 8s 易被慢网吃掉整源沉底
 
 try:
     from base.spider import Spider as SpiderBase
@@ -174,6 +174,7 @@ class Spider(SpiderBase):
                     {
                         "headers": headers,
                         "timeout": TIMEOUT_MS,
+                        "cookie": True,
                         "buffer": 3
                     }
                 )
@@ -340,6 +341,7 @@ class Spider(SpiderBase):
                         "Accept": "*/*"
                     },
                     "timeout": TIMEOUT_MS,
+                    "cookie": True,
                     "buffer": 3
                 }
             )

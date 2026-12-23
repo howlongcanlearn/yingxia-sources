@@ -62,6 +62,19 @@
 # 已收藏 uncollect 不重复提交, 无按钮可见报错不猜路径)
 # 「映匣收藏」清单并存入, 写 ext cookie 账号, 结果 msg 弹窗, 表单
 # 发现失败可见报错不假成功。
+# 2026-12-23 演员排序 (ji): 演员/系列/片商列表排序加作品数 (当前页
+# 本地, 名称带计数解析); 实体作品页 (演员/系列/片商/导演) 首屏带
+# 排序切换文件夹 发布时间/评分/热度(评价人数), 网页无热度/播放/评分
+# 排序参数 (RSSHub 演员路由只有 t= 过滤, vst=1/2 是主页发布时间/
+# 磁链更新), 故合并前 5 页本地重排并在名字标明, 不冒充全站排序。
+# 2026-12-23 GetAV 经常缺席 (START-695 LTX1080 不在播放源): 仓库
+# 文件已改名 getav18.py->getav.py (旧名 raw 404), 而强源/优先/回落
+# 清单仍写旧名 -> 目录双读失败走回落时子源加载 404 整源沉底被
+# 普通类 cap 挤掉; 目录读成功时 getav.py 又不在强源表, 排普通
+# 调度+12s 封顶被慢源饿死。修: 三处改新名 + 别名归一 (旧名自动
+# 映射新名, 加载失败按别名重试, 目录双份去重), 目录读取加
+# GitHub 网页树一路 (jsDelivr 分支树旧快照无 jav 子目录、API
+# 共享出口限流, 网页 HTML 内嵌 JSON 有真实文件名)。
 import base64
 import html as _html
 import json
@@ -149,6 +162,14 @@ class Spider(_BaseSpider):
     # ji 2026-12-18: ONE 已移出 py/18/jav (在 unwork), 但 jsDelivr 目录
     # 快照/回落清单仍可能带出 ONE18, 同样隐藏, 不再出现在播放源里
     _HIDDEN_SOURCES = frozenset(("18av_t.py", "one18.py"))
+    # 仓库改名别名: 旧名 -> 现名。调度/优先/加载/去重都先归一,
+    # 免得改名后强源表对不上、回落清单拉旧名 404 (getav 实证)。
+    _SOURCE_ALIASES = {"getav18.py": "getav.py"}
+
+    @classmethod
+    def _canon_source(cls, fname):
+        low = str(fname or "").lower()
+        return cls._SOURCE_ALIASES.get(low, fname)
 
     def getName(self):
         return "JavDB"
@@ -260,6 +281,79 @@ class Spider(_BaseSpider):
                           "vod_remarks": remarks})
         return items
 
+    @staticmethod
+    def _sort_items(items, sort):
+        # 本地排序 (当前已抓页): date 发布时间 / rating 评分 /
+        # hot 热度=评价人数 (列表无播放量, 不冒充播放排序)
+        def date_key(it):
+            m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})",
+                          it.get("vod_remarks") or "")
+            if m:
+                return tuple(int(x) for x in m.groups())
+            m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})",
+                          it.get("vod_remarks") or "")
+            return (int(m.group(3)), int(m.group(1)),
+                    int(m.group(2))) if m else (0, 0, 0)
+        def rating_key(it):
+            m = re.search(r"(\d+(?:\.\d+)?)\s*分", it.get("vod_remarks") or "")
+            return float(m.group(1)) if m else -1
+        def hot_key(it):
+            m = re.search(r"([\d,]+)\s*(?:人|評價|评价)",
+                          it.get("vod_remarks") or "")
+            return int(m.group(1).replace(",", "")) if m else -1
+        key = {"date": date_key, "rating": rating_key,
+               "hot": hot_key}.get(sort)
+        return sorted(items, key=key, reverse=True) if key else items
+
+    def _entity_page(self, prefix, base, slug, page, f="", sort=""):
+        # 实体作品页: 首屏带排序切换文件夹 (映匣文件夹页无 filter UI);
+        # 选排序后合并前 5 页本地重排一次返回, 名字标明范围。
+        labels = (("date", "发布时间"), ("rating", "评分"),
+                  ("hot", "热度(评价人数)"))
+        switches = [{"vod_id": "%s%s~%s" % (prefix, slug, sv),
+                     "vod_name": "↕ 按%s排序(前5页)" % label,
+                     "vod_pic": "", "vod_remarks": "作品排序",
+                     "vod_tag": "folder"}
+                    for sv, label in labels if sv != sort]
+        if sort:
+            switches.insert(0, {"vod_id": prefix + slug,
+                                "vod_name": "↕ 默认排序",
+                                "vod_pic": "", "vod_remarks": "作品排序",
+                                "vod_tag": "folder"})
+        def fetch(pg):
+            params = {"page": str(pg)}
+            if f:
+                params["f"] = f
+            if sort == "date":
+                params["vst"] = "1"  # 主页发布时间参数, 实体页不认也不害
+            html_text, _ = self._get_text(
+                self._host + base + slug + "?" +
+                urllib.parse.urlencode(params))
+            return self._parse_list(html_text)
+        if not sort:
+            items = fetch(page)
+            if page == 1:
+                items = switches + items
+            return {"list": items, "page": page,
+                    "pagecount": page + (1 if items else 0),
+                    "limit": len(items), "total": len(items)}
+        if page > 1:
+            return {"list": [], "page": page, "pagecount": 1,
+                    "limit": 0, "total": 0}
+        merged, seen = [], set()
+        for pg in range(1, 6):
+            batch = fetch(pg)
+            fresh = [it for it in batch if it["vod_id"] not in seen]
+            if not fresh:
+                break
+            seen.update(it["vod_id"] for it in fresh)
+            merged.extend(fresh)
+            if len(batch) < 10:
+                break
+        items = switches + self._sort_items(merged, sort)
+        return {"list": items, "page": 1, "pagecount": 1,
+                "limit": len(items), "total": len(items)}
+
     def _list_page(self, url, page, cnsub=""):
         page_html, _ = self._get_text(url)
         items = self._parse_list(page_html)
@@ -347,7 +441,9 @@ class Spider(_BaseSpider):
         for tid in ("rank_censored", "rank_uncensored", "rank_western", "rank_fc2"):
             filters[tid] = [period_flt, cnsub_flt]
         filters["rank_fanza"] = [cnsub_flt]
-        name_sort = cls._flt("nsort", "排序", [("默认", ""), ("名称A-Z", "name")])
+        name_sort = cls._flt("nsort", "排序", [("默认(站方序)", ""),
+                                               ("作品数(当前页)", "count"),
+                                               ("名称A-Z(当前页)", "name")])
         filters["actors"] = [
             cls._flt("zone", "分区", [("推荐", ""), ("有码", "censored"),
                                       ("无码", "uncensored"), ("欧美", "western")]),
@@ -367,6 +463,9 @@ class Spider(_BaseSpider):
             cls._flt("f", "过滤", [("全部", ""), ("可播放", "playable"),
                                    ("单体作品", "single"), ("可下载", "download"),
                                    ("含字幕", "cnsub")]),
+            cls._flt("sort", "排序", [("默认", ""), ("发布时间(前5页)", "date"),
+                                      ("评分(前5页)", "rating"),
+                                      ("热度·评价人数(前5页)", "hot")]),
         ]
         filters["ltx"] = list_flt
         filters["tag_zone"] = [
@@ -374,11 +473,17 @@ class Spider(_BaseSpider):
             cls._flt("vst", "排序", [("默认", ""), ("发布日期", "1"),
                                      ("磁链更新", "2")]),
         ]
+        entity_sort = cls._flt("sort", "作品排序",
+                               [("默认", ""), ("发布时间(前5页)", "date"),
+                                ("评分(前5页)", "rating"),
+                                ("热度·评价人数(前5页)", "hot")])
         filters["actor_zone"] = [
             cls._flt("actor", "选择女优", [("全部", "")] + list(cls._ACTOR_OPTS)),
+            entity_sort,
         ]
         filters["new_actor"] = [
             cls._flt("actor", "选择新人", [("全部", "")] + list(cls._NEW_ACTOR_OPTS)),
+            entity_sort,
         ]
         filters["latest"] = [
             cls._flt("type", "类型", [("全部", ""), ("有码", "censored"),
@@ -440,6 +545,14 @@ class Spider(_BaseSpider):
                             "vod_tag": "folder"})
         if nsort == "name":
             folders.sort(key=lambda it: it["vod_name"].lower())
+        elif nsort == "count":
+            def count_key(it):
+                m = re.search(r"[（(]\s*([\d,]+)\s*[）)]", it["vod_name"])
+                if not m:
+                    m = re.search(r"([\d,]+)\s*(?:部|作品|videos?)?\s*$",
+                                  it["vod_name"], re.I)
+                return int(m.group(1).replace(",", "")) if m else -1
+            folders.sort(key=count_key, reverse=True)
         return {"list": folders, "page": page,
                 "pagecount": page + (1 if folders else 0),
                 "limit": len(folders), "total": len(folders)}
@@ -470,15 +583,14 @@ class Spider(_BaseSpider):
         for prefix, base in (("actor@", "/actors/"), ("series@", "/series/"),
                              ("maker@", "/makers/"), ("director@", "/directors/")):
             if tid.startswith(prefix):
-                slug = tid.split("@", 1)[1]
+                slug, _, tid_sort = tid.split("@", 1)[1].partition("~")
                 if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
                     return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
                 f = pick("f", ("playable", "single", "download", "cnsub"))
-                if f:
-                    params["f"] = f
-                params["page"] = str(page)
-                return self._list_page(self._host + base + slug + "?" +
-                                       urllib.parse.urlencode(params), page)
+                sort = tid_sort if tid_sort in ("date", "rating", "hot") \
+                    else pick("sort", ("date", "rating", "hot"))
+                return self._entity_page(prefix, base, slug, page,
+                                         f=f, sort=sort)
         if tid.startswith("tag@"):
             for k, v in urllib.parse.parse_qsl(tid.split("@", 1)[1]):
                 params[k] = v
@@ -489,8 +601,9 @@ class Spider(_BaseSpider):
             opts = self._ACTOR_OPTS if tid == "actor_zone" else self._NEW_ACTOR_OPTS
             slug = pick("actor", tuple(v for _, v in opts))
             if slug:
-                return self._list_page(self._host + "/actors/" + slug +
-                                       "?page=" + str(page), page)
+                return self._entity_page(
+                    "actor@", "/actors/", slug, page,
+                    sort=pick("sort", ("date", "rating", "hot")))
             if page > 1:
                 return {"list": [], "page": page, "pagecount": page,
                         "limit": 0, "total": 0}
@@ -536,7 +649,7 @@ class Spider(_BaseSpider):
             url = self._host + path + ("/" + zone if zone and tid != "tags_list" else "")
             url += "?page=" + str(page)
             return self._folder_page(url, page, kind,
-                                     nsort=pick("nsort", ("name",)))
+                                     nsort=pick("nsort", ("name", "count")))
         if tid.startswith("rank_"):
             if tid != "rank_fanza":
                 params["p"] = pick("period", ("daily", "weekly", "monthly"), "daily")
@@ -1988,29 +2101,54 @@ class Spider(_BaseSpider):
         sources = []  # 只列仓库 py/18/jav 真实文件, 无兜底假线
         parts = self._github_dir.split("/")
         owner, repo, sub = parts[0], parts[1], parts[2:]
-        # 首选 jsDelivr 目录接口: api.github.com 未登录限流 60次/时/IP,
-        # VPN 共享出口极易 403 rate limit, 目录读不到 -> 详情无线。
+        # 首选 GitHub 网页目录: jsDelivr 分支树是搬家前旧快照 (无
+        # jav 子目录, 读出空), api.github.com 未登录限流 60次/时/IP
+        # 共享出口极易 403, 两路同空就只能走写死回落清单 (改名即
+        # 404, getav 实证)。网页 HTML 内嵌 JSON 有真实文件名,
+        # 不限流; 解析不到再走下面两路。
         try:
-            tree = json.loads(self._fetch_plain(
-                "https://data.jsdelivr.com/v1/packages/gh/%s/%s@main" % (owner, repo)) or "{}")
-            node = tree.get("files") or []
-            for seg in sub:
-                nxt = []
-                for it in node:
-                    if it.get("type") == "directory" and it.get("name") == seg:
-                        nxt = it.get("files") or []
-                        break
-                node = nxt
-                if not node:
-                    break
-            for item in node:
-                name = str(item.get("name") or "")
-                if item.get("type") == "file" and name.endswith(".py") \
-                        and name not in ("javdb_tg.py", "javdb_web.py") \
+            page = self._fetch_plain(
+                "https://github.com/%s/%s/tree/main/%s"
+                % (owner, repo, "/".join(sub)))
+            seen = set()
+            for g in re.findall(r'"name"\s*:\s*"((?:[^"\\]|\\.)*\.py)"',
+                                page or ""):
+                try:
+                    name = json.loads('"' + g + '"')
+                except Exception:
+                    name = g
+                if name in seen or "/" in name:
+                    continue
+                seen.add(name)
+                if name not in ("javdb_tg.py", "javdb_web.py") \
                         and name.lower() not in self._HIDDEN_SOURCES:
                     sources.append((name[:-3], name))
+            if len(sources) < 5:  # 页面结构变了/被挡, 不认半截清单
+                sources = []
         except Exception:
             sources = []
+        if not sources:
+            try:
+                tree = json.loads(self._fetch_plain(
+                    "https://data.jsdelivr.com/v1/packages/gh/%s/%s@main" % (owner, repo)) or "{}")
+                node = tree.get("files") or []
+                for seg in sub:
+                    nxt = []
+                    for it in node:
+                        if it.get("type") == "directory" and it.get("name") == seg:
+                            nxt = it.get("files") or []
+                            break
+                    node = nxt
+                    if not node:
+                        break
+                for item in node:
+                    name = str(item.get("name") or "")
+                    if item.get("type") == "file" and name.endswith(".py") \
+                            and name not in ("javdb_tg.py", "javdb_web.py") \
+                            and name.lower() not in self._HIDDEN_SOURCES:
+                        sources.append((name[:-3], name))
+            except Exception:
+                sources = []
         if not sources:
             api = "https://api.github.com/repos/%s/%s/contents/%s" % (owner, repo, "/".join(sub))
             try:
@@ -2026,14 +2164,21 @@ class Spider(_BaseSpider):
             names = ("123AV18.py", "18av.py", "7mmtv.py", "AV0118.py",
                      "AV星球18.py", "AdultAV18.py", "FCJAV.py", "Jable.py",
                      "JavDay.py", "Javmenu.py", "Javtiful.py", "ThisAV18.py",
-                     "getav18.py", "javfuz.py", "javmost.py", "javrate.py",
+                     "getav.py", "javfuz.py", "javmost.py", "javrate.py",
                      "javyw.py", "missav.py", "sextb.py", "supjav.py",
                      "tbjav.py", "topjav.py")
             return sorted(((n[:-3], n) for n in names
                            if n.lower() not in self._HIDDEN_SOURCES),
                           key=lambda x: x[1].lower())
-        sources = [(n, f) for n, f in sources
-                   if f.lower() not in self._HIDDEN_SOURCES]
+        # 别名去重: 仓库新旧名并存时只留现名一份, 防同源双线
+        dedup = {}
+        for n, f in sources:
+            if f.lower() in self._HIDDEN_SOURCES:
+                continue
+            canon = self._canon_source(f)
+            if canon.lower() not in dedup or f == canon:
+                dedup[canon.lower()] = (canon[:-3], canon)
+        sources = list(dedup.values())
         sources.sort(key=lambda x: x[1].lower())
         if sources:  # 空结果不缓存, 下次详情重试, 避免一次限流永久无线
             self._play_sources_cache = sources
@@ -2053,7 +2198,14 @@ class Spider(_BaseSpider):
         raw = "https://raw.githubusercontent.com/%s/%s/main/%s/%s" % (parts[0], parts[1], "/".join(parts[2:]), fname)
         code_text = self._fetch_plain(raw)
         if "class Spider" not in code_text:
-            raise RuntimeError("源文件读取失败: " + fname)
+            # 改名兜底: 旧缓存/回落清单带旧名时按别名现名重试一次
+            canon = self._canon_source(fname)
+            if canon != fname:
+                code_text = self._fetch_plain(
+                    "https://raw.githubusercontent.com/%s/%s/main/%s/%s"
+                    % (parts[0], parts[1], "/".join(parts[2:]), canon))
+            if "class Spider" not in code_text:
+                raise RuntimeError("源文件读取失败: " + fname)
         mod = types.ModuleType("dyn_" + fname[:-3])
         exec(compile(code_text, fname, "exec"), mod.__dict__)
         spider = mod.Spider()
@@ -2325,10 +2477,10 @@ class Spider(_BaseSpider):
     # (LTX) > topjav (破解量大)。
     # GetAV 单 flag 集内含 uc-ltx_* 集 (SNOS-334 实证), 也是 LTX 强源,
     # 排 sextb 前 (API 快); 123AV 有 uncensored-leaked 版, 排强源末。
-    _STRONG_SOURCES = ("javfuz.py", "javyw.py", "getav18.py", "sextb.py",
+    _STRONG_SOURCES = ("javfuz.py", "javyw.py", "getav.py", "sextb.py",
                        "tbjav.py", "topjav.py", "123av18.py")
     # LTX 之后固定优先的源 (按此序, 找到该番号才占位)
-    _PREFERRED = ("missav.py", "jable.py", "18av.py", "supjav.py", "getav18.py")
+    _PREFERRED = ("missav.py", "jable.py", "18av.py", "supjav.py", "getav.py")
     # 单源搜索->详情封顶 (分级): ThisAV 实测 84s 占死一个展开
     # 线程, 普通源 12s 封顶早放行给排队源; 强源/优先源是首波
     # 重点, 给 22s 余量 (真机慢站搜索+详情两次请求), 不为腾位
@@ -2339,7 +2491,8 @@ class Spider(_BaseSpider):
 
     def _preferred_index(self, fname):
         try:
-            return self._PREFERRED.index(str(fname or "").lower())
+            return self._PREFERRED.index(
+                str(self._canon_source(fname) or "").lower())
         except ValueError:
             return len(self._PREFERRED)
 
@@ -2350,7 +2503,7 @@ class Spider(_BaseSpider):
 
     def _schedule_key(self, fname, idx):
         """展开调度序: 强源 (0) > 优先五源 (1) > 其余目录序 (2)。"""
-        low = str(fname or "").lower()
+        low = str(self._canon_source(fname) or "").lower()
         if low in self._STRONG_SOURCES:
             return 0, self._STRONG_SOURCES.index(low), idx
         pref = self._preferred_index(fname)
