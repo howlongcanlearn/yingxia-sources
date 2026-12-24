@@ -74,10 +74,10 @@ from base.spider import Spider
 # class 只放主入口; 规范 URL 带 8 位后缀, 后缀运行时从首页导航
 # 解析, 解析不到回退 guess 路径 (只有 /genre/censored 已验证 302)。
 CLASSES = [
-    {"type_id": "censored", "type_name": "有码 Censored", "guess": "/genre/censored"},
-    {"type_id": "uncensored", "type_name": "无码 Uncensored", "guess": "/genre/uncensored"},
-    {"type_id": "amateur", "type_name": "素人 Amateur", "guess": "/genre/amateur"},
-    {"type_id": "subtitle", "type_name": "英文字幕 Subtitle", "guess": "/genre/subtitle"},
+    {"type_id": "censored", "type_name": "有码 Censored", "guess": "/jav-censored-ljc2ryki"},
+    {"type_id": "uncensored", "type_name": "无码 Uncensored", "guess": "/jav-uncensored-2wpudnjf"},
+    {"type_id": "amateur", "type_name": "素人 Amateur", "guess": "/jav-amateur-7wcuqoax"},
+    {"type_id": "subtitle", "type_name": "英文字幕 Subtitle", "guess": "/jav-subtitle-k2ceplbs"},
 ]
 NAV_PATTERNS = {
     "censored": (re.compile(r"^/(?:genre/)?(?:jav-)?censored-[a-z0-9]{8}$"), ["censored"]),
@@ -242,7 +242,7 @@ class Spider(Spider):
 
     def init(self, extend=""):
         self.host = "https://sextb.xyz"
-        self.hosts = ["https://sextb.xyz", "https://sextb.net", "https://sextb.cc"]
+        self.hosts = ["https://sextb.xyz", "https://sextb.net", "https://sextb.cc", "https://sextb.org"]
         self.ua = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
         self.headers = {
@@ -381,7 +381,7 @@ class Spider(Spider):
             if net is None:
                 return ""
             opts = {"headers": dict(headers or {}), "cookie": True,
-                    "timeout": 55000}
+                    "timeout": 20000}
             if data is not None:
                 opts["method"] = "post"
                 opts["postType"] = "form"
@@ -596,7 +596,9 @@ class Spider(Spider):
         if self._class_paths and self._class_paths.get(tid):
             return self._class_paths[tid]
         cls = next((c for c in CLASSES if c["type_id"] == tid), None)
-        guess = cls["guess"] if cls else "/genre/censored"
+        guess = cls["guess"] if cls else "/jav-censored-ljc2ryki"
+        if self._valid_genre_path(guess):
+            return guess
         # guess /genre/<name> 跟随跳转取规范形 /jav-<name>-<后缀>
         # (四类 xyz 实测均 302); 规范形分页 /pg-<n> 已验证。
         # 导航里的 /genre/<name>-<后缀> 与规范形不一致, 只作兜底。
@@ -1144,7 +1146,7 @@ class Spider(Spider):
             ext = extend if isinstance(extend, dict) else {}
             path = self._valid_genre_path(ext.get("genre")) or self._class_path(tid)
             url = self._build_list_url(path, pg, ext)
-            html = self._get(url)
+            html = self._get(url, timeout=15, retries=1)
             items = self.parseList(html)
             pagecount = self._page_count_for(html, items, pg)
             return {"list": items, "page": pg, "pagecount": pagecount,
