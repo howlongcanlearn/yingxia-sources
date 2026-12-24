@@ -97,6 +97,16 @@ class Spider(BaseSpider):
         ("maker", "片商", None),
         ("actors", "女优", None),
     ]
+    # category_id -> 分类名 (2026-12-24 按 category 参数逐类实测;
+    # No Mosaic 与 Leaked 同 id, 是流出的子集筛选, 无独立 id)。
+    # 流出必须进 remarks/detail: 否则 JavDB 展开把流出版当普通版,
+    # 且同番号有码+流出两条搜索项会被合并成重复的普通线。
+    CATEGORY_LABELS = {
+        "5f75927b5c425008d254a788": "有码",
+        "5f7592975c425008d254a789": "无码",
+        "606d1f633a5281073f6c18b4": "FC2",
+        "638ba0b6e6248f567f04b84c": "流出",
+    }
     PAGE_SIZE = 24
     FOLDER_SIZE = 48
 
@@ -144,6 +154,22 @@ class Spider(BaseSpider):
 
     # ---------- 网络层（urllib 自带实现，唯一取数入口） ----------
     def _raw_get(self, url, timeout=20):
+        net = getattr(self, "net", None)
+        if net is not None and not self._proxy:
+            try:
+                headers = {k: v for k, v in self.headers.items()
+                           if k != "Accept-Encoding"}
+                r = net.req(url, {"headers": headers, "cookie": True,
+                                  "timeout": int(timeout * 1000)})
+                if isinstance(r, dict):
+                    code = r.get("code") or r.get("status") or 0
+                    text = r.get("content") or ""
+                    if isinstance(text, bytes):
+                        text = text.decode("utf-8", "ignore")
+                    if text and int(code) < 400:
+                        return text
+            except Exception:
+                pass
         headers = dict(self.headers)
         req = urllib.request.Request(url, headers=headers)
         openers = []
@@ -266,12 +292,18 @@ class Spider(BaseSpider):
                 return mid, "", ""
         return vod_id, "", ""
 
+    def _category_label(self, item):
+        return self.CATEGORY_LABELS.get(str(item.get("category_id") or ""), "")
+
     def _vod(self, item):
         name = self._title(item)
         if not item.get("_id") or not name:
             return None
         pic = item.get("wide_thumbnail") or item.get("thumbnail_image") or ""
         remarks = []
+        label = self._category_label(item)
+        if label:
+            remarks.append(label)
         if item.get("subtitle_link"):
             remarks.append("字幕")
         rating = item.get("rating") or item.get("imdb_score")
@@ -481,8 +513,7 @@ class Spider(BaseSpider):
                 embed = item.get("mmtv_embed") or ""
             if embed:
                 lines.append(("嗅探", "正片$%s|embed" % mid))
-            if not lines:
-                lines.append(("Manko", "正片$%s|embed" % mid))
+            # 无任何线路就诚实空, 不造一条指向详情页的假正片线
             content = ""
             desc = item.get("discription") or []
             if isinstance(desc, list):
@@ -491,6 +522,9 @@ class Spider(BaseSpider):
                 content = (by_lang.get("zh") or by_lang.get("ja")
                            or by_lang.get("en") or "")
             remarks = []
+            label = self._category_label(item)
+            if label:
+                remarks.append(label)
             if item.get("file_size_2") or item.get("file_size_1"):
                 remarks.append(str(item.get("file_size_2") or item.get("file_size_1")))
             if item.get("share_date"):
@@ -504,6 +538,8 @@ class Spider(BaseSpider):
                 "vod_area": "",
                 "vod_actor": "",
                 "vod_director": str(item.get("maker") or ""),
+                "vod_class": ",".join(str(t) for t in (item.get("tags") or []) if t),
+                "type_name": label,
                 "vod_content": content,
                 "vod_play_from": "$$$".join(n for n, _ in lines),
                 "vod_play_url": "$$$".join(u for _, u in lines),
@@ -582,9 +618,8 @@ class Spider(BaseSpider):
                 return {"parse": 1, "url": embed,
                         "header": {"User-Agent": self.ua,
                                    "Referer": self.host + "/home"}}
-            return {"parse": 1,
-                    "url": "%s/movie-info/%s" % (self.host, mid),
-                    "header": {"User-Agent": self.ua}}
+            return {"parse": 0, "url": "",
+                    "msg": "Manko 该片无可用播放线路"}
         except Exception:
-            return {"parse": 1, "url": self.host + "/home",
-                    "header": {"User-Agent": self.ua}}
+            return {"parse": 0, "url": "",
+                    "msg": "Manko 播放解析失败"}
