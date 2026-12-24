@@ -75,6 +75,10 @@
 # 映射新名, 加载失败按别名重试, 目录双份去重), 目录读取加
 # GitHub 网页树一路 (jsDelivr 分支树旧快照无 jav 子目录、API
 # 共享出口限流, 网页 HTML 内嵌 JSON 有真实文件名)。
+# 2026-12-24 清单同名 (ji): 已有清单只给「存入已有清单「X」」集,
+# 新建集只给不存在的名字 (归一化比对去计数/空格, 精确比对漏判
+# 标签带计数时点新建撞名报错); 旧详情/竞态点新建同名或服务端
+# 回撞名错误时, 自动改存入已有同名清单, 不再报错。
 import base64
 import html as _html
 import json
@@ -990,16 +994,22 @@ class Spider(_BaseSpider):
                 sync_eps.append((label + " " + name.replace("$", " ").replace("#", " "))
                                 + "$sync:" + kind + ":" + slug + ":" + vid)
         for lid, lname, checked in user_lists[:20]:
-            sync_eps.append((("已在清单 " if checked else "存入清单 ") +
-                             lname.replace("$", " ").replace("#", " "))
+            sync_eps.append((("已在清单「" if checked else "存入已有清单「") +
+                             lname.replace("$", " ").replace("#", " ") + "」")
                             + "$sync:list:" + vid + ":" + lid)
-        # 可建多个清单: 预设名 + 按系列/演员自动命名 (映匣无文字输入)
+        # 可建多个清单: 预设名 + 按系列/演员自动命名 (映匣无文字输入)。
+        # 已有同名清单不再给「新建」集 (ji 2026-12-24: 同名新建会报错),
+        # 只留上面「存入已有清单「X」」; 比对归一化 (标签常带计数/空格,
+        # 精确比对会漏判 -> 点新建撞名)。按全部清单判, 不只前 20 个。
+        existing_norm = {self._norm_list_name(n) for _i, n, _c in user_lists}
         new_names = ["映匣收藏", "映匣收藏2", "映匣收藏3"]
         for _slug, nm in series_links[:1] + actor_links[:1]:
             nm = nm.replace("$", " ").replace("#", " ").strip()[:40]
             if nm and nm not in new_names:
                 new_names.append(nm)
         for nm in new_names:
+            if self._norm_list_name(nm) in existing_norm:
+                continue
             sync_eps.append(("新建清单「" + nm + "」并存入$sync:newlist:" + vid
                              + ":" + urllib.parse.quote(nm, safe="")))
         lines = lines + [("收藏同步", "#".join(sync_eps))]
@@ -1066,6 +1076,24 @@ class Spider(_BaseSpider):
             re.search(r'content=["\']([^"\']+)["\'][^>]+name=["\']csrf-token', page_html or "") or \
             re.search(r'name=["\']authenticity_token["\'][^>]+value=["\']([^"\']+)', page_html or "")
         return _html.unescape(m.group(1)) if m else ""
+
+    @staticmethod
+    def _norm_list_name(name):
+        """清单名归一化比对: 去首尾/内部空白、尾部计数 (3)/(3 部),
+        全半角括号统一, 大小写不敏感。详情标签常带计数, 精确比对
+        会把已有清单误判不存在 -> 新建撞名报错 (ji 2026-12-24)。"""
+        s = _html.unescape(str(name or "")).strip()
+        s = re.sub(r"[（(]\s*\d+\s*(?:部|个|項|项)?\s*[）)]\s*$", "", s)
+        s = re.sub(r"\s+", "", s)
+        return s.casefold()
+
+    @staticmethod
+    def _find_list(lists, list_name):
+        want = Spider._norm_list_name(list_name)
+        for lid, name, _c in lists or []:
+            if Spider._norm_list_name(name) == want:
+                return lid
+        return ""
 
     @staticmethod
     def _parse_save_list_form(page_html):
@@ -1245,13 +1273,15 @@ class Spider(_BaseSpider):
         if kind in ("list", "newlist"):
             form, lists = self._parse_save_list_form(page_html)
             target = parts[2] if kind == "list" and len(parts) > 2 else ""
+            via_existing = False
             if kind == "newlist":
                 list_name = (urllib.parse.unquote(parts[2])[:40].strip()
                              if len(parts) > 2 else "") or "映匣收藏"
-                existing = [lid for lid, name, _c in lists if name == list_name]
-                if existing:
-                    target = existing[0]
-                else:
+                # 已有同名 (归一化比对): 不新建, 直接存入已有清单。
+                # 详情已隐藏这类新建集, 这里兜住旧详情/竞态点进来的。
+                target = self._find_list(lists, list_name)
+                via_existing = bool(target)
+                if not target:
                     nf = self._parse_new_list_form(page_html)
                     if not nf:
                         return {"parse": 0, "url": "", "header": {},
@@ -1263,20 +1293,35 @@ class Spider(_BaseSpider):
                     if action.startswith("/"):
                         action = self._host + action
                     code, text = self._post_form(action, pairs, detail_url)
+                    # 服务端撞名 (竞态/标签没解析出已有清单): 不报错,
+                    # 重抓详情找到同名清单改存入已有。
+                    dup = bool(re.search(
+                        r"已存在|已经存在|重複|重复|名稱已被|名称已被|"
+                        r"has already been taken|already exists",
+                        text or "", re.I))
                     res = self._sync_result(code, text, "已新建清单「%s」" % list_name)
-                    if "✅" not in res["msg"]:
-                        return res
-                    page_html, _ = self._get_text(detail_url)
-                    csrf = self._csrf(page_html) or csrf
-                    form, lists = self._parse_save_list_form(page_html)
-                    got = [lid for lid, name, _c in lists if name == list_name]
-                    if not got:
-                        return {"parse": 0, "url": "", "header": {},
-                                "msg": "清单已建但详情页还没刷出, 重进详情点「存入清单 %s」" % list_name}
-                    target = got[0]
+                    if dup or "✅" not in res["msg"]:
+                        page_html, _ = self._get_text(detail_url)
+                        csrf = self._csrf(page_html) or csrf
+                        form, lists = self._parse_save_list_form(page_html)
+                        target = self._find_list(lists, list_name)
+                        if not target:
+                            return res
+                        via_existing = True
+                    else:
+                        page_html, _ = self._get_text(detail_url)
+                        csrf = self._csrf(page_html) or csrf
+                        form, lists = self._parse_save_list_form(page_html)
+                        target = self._find_list(lists, list_name)
+                        if not target:
+                            return {"parse": 0, "url": "", "header": {},
+                                    "msg": "清单已建但详情页还没刷出, 重进详情点「存入已有清单「%s」」" % list_name}
             if not form:
                 return {"parse": 0, "url": "", "header": {},
                         "msg": "存入清单失败: 详情页未找到存入清单表单 (可能未登录), 重进详情再点"}
+            if not target:
+                return {"parse": 0, "url": "", "header": {},
+                        "msg": "存入清单失败: 没找到目标清单, 重进详情再点"}
             pairs = list(form["hidden"])
             if not dict(pairs).get("authenticity_token"):
                 pairs.append(("authenticity_token", csrf))
@@ -1288,7 +1333,9 @@ class Spider(_BaseSpider):
                 action = self._host + action
             name = next((n for lid, n, _c in lists if lid == target), target)
             code, text = self._post_form(action, pairs, detail_url)
-            return self._sync_result(code, text, "已存入清单「%s」" % name)
+            ok = ("已存入已有清单「%s」" % name) if via_existing else \
+                ("已存入清单「%s」" % name)
+            return self._sync_result(code, text, ok)
         return {"parse": 0, "url": "", "header": {}, "msg": "未知同步动作"}
 
     # ---------- 磁力解析 + 网盘离线 ----------
