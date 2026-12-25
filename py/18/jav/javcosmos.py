@@ -82,6 +82,22 @@ class Spider(BaseSpider):
         return None
 
     # ---------- fetch: host net.req first, urllib fallback ----------
+    def _cookie_names(self):
+        return [c.split("=")[0].strip() for c in self.cookie.split(";")
+                if "=" in c]
+
+    def _cookie_diag(self):
+        names = self._cookie_names()
+        missing = []
+        if not any("auth-token" in n for n in names):
+            missing.append("sb-...-auth-token")
+        if any(n.endswith("auth-token.0") for n in names) and \
+                not any(n.endswith("auth-token.1") for n in names):
+            missing.append("auth-token.1分片")
+        if not any("site-browse" in n for n in names):
+            missing.append("__Host-site-browse")
+        return names, missing
+
     def _headers(self, referer=""):
         h = {"User-Agent": UA,
              "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
@@ -355,6 +371,7 @@ class Spider(BaseSpider):
         # ---- play lines: only what the page explicitly carries ----
         episodes = []  # (rank, name, id)
         plain_urls = set()
+        text = text.replace("\\u0026", "&").replace("\\u003d", "=")
         for m in re.finditer(
                 r'https?:\\?/\\?/[^"\'\s<>\\]+\.(?:m3u8|mp4)'
                 r'(?:\?[^"\'\s<>\\]*)?', text, re.I):
@@ -521,8 +538,19 @@ class Spider(BaseSpider):
                            % (res["code"] or "?")}
         if raw.startswith("login:"):
             if self.cookie:
+                names, missing = self._cookie_diag()
+                stage = "cookie名:" + ",".join(names)
+                if missing:
+                    stage += "；缺:" + ",".join(missing) + "（请把站内全部 cookie 填入 ext，auth-token 可能有 .0/.1 分片）"
+                try:
+                    ent = self._fetch("/api/membership/entitlement",
+                                      referer=HOST + "/")
+                    stage += "；entitlement HTTP %s %s" % (
+                        ent["code"] or "?", ent["text"][:160])
+                except Exception as e:
+                    stage += "；entitlement 检查失败 %s" % e
                 return {"parse": 0,
-                        "msg": "已带自有 cookie 请求详情，站方仍未返回串流地址（可能 cookie 失效、会员抢先期或需在站内完成浏览验证）；未做兜底"}
+                        "msg": "已带自有 cookie 请求详情，站方仍未返回串流地址。" + stage}
             return {"parse": 0,
                     "msg": "javcosmos 匿名不能串流（条款：登录后播放，LTX 免费无限、新 LTX 会员抢先7天）。请把自有账号 cookie 填入 secret Gist 的 ext {\"cookie\":\"...\"} 后重试"}
         if raw.startswith("gate:"):
