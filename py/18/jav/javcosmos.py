@@ -3,6 +3,7 @@
 # 映匣 / 蜂蜜（FongMi）Python Spider - JavCosmos (https://javcosmos.com)
 # 零第三方依赖；列表走 SSR 页面，播放走官方 API（R2 直连 MP4 / HLS 线路）
 import base64
+import datetime
 import html
 import http.client
 import json
@@ -111,7 +112,7 @@ class _Http(object):
             pass
         self._conn = None
 
-    def request(self, method, path, headers=None, body=None):
+    def request(self, method, path, headers=None, body=None, force_cookie=None, timeout_ms=25000, direct=False):
         if path.startswith(HOST):
             path = path[len(HOST):] or "/"
         h = {
@@ -127,18 +128,26 @@ class _Http(object):
         if headers:
             for k, v in headers.items():
                 h[k] = v
-        if isinstance(body, (dict, list)):
+        json_body = body if isinstance(body, (dict, list)) else None
+        if json_body is not None:
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
             h[('Content-'+'Type')] = ('applicat'+'ion/json')
         # Yingxia host-first: per-site cookies injected by host (cookie:True),
         # no ext needed. Omit explicit Cookie so it doesn't override injection.
-        net = self.host_net() if callable(self.host_net) else self.host_net
+        net = None if direct else (self.host_net() if callable(self.host_net) else self.host_net)
         if net is not None:
             hh = {k: v for k, v in h.items() if k.lower() != 'cookie'}
-            opts = {"headers": hh, "timeout": 25000, "cookie": True, "buffer": 3}
+            if force_cookie:
+                hh["Cookie"] = force_cookie
+            opts = {"headers": hh, "timeout": timeout_ms, "cookie": True, "buffer": 3}
             if method != "GET":
                 opts["method"] = method
-            if body is not None:
+            if json_body is not None:
+                # Yingxia host: JSON needs postType + dict data; a raw string
+                # is form-encoded/dropped, server then sees no workId (400).
+                opts["postType"] = "json"
+                opts["data"] = json_body
+            elif body is not None:
                 opts["data"] = body.decode('utf-8','ignore') if isinstance(body,(bytes,bytearray)) else body
             try:
                 resp = net.req(HOST + path, opts)
@@ -521,16 +530,41 @@ class Spider(_BaseSpider):
                 },
                 body=b"",
             )
+            if status in (200, 204):
+                return True
+        except Exception:
+            pass
+        try:
+            status, _, _ = self._http.request(
+                "POST", ("/"+"_browse/gate"),
+                headers={('x-site'+'-gate'): "1", "Origin": HOST, "Referer": REFERER, "Accept": "*/*"},
+                body=b"", direct=True)
             return status in (200, 204)
         except Exception:
             return False
 
     def _request(self, method, path, headers=None, body=None):
         with self._lock:
-            status, hs, data = self._http.request(method, path, headers=headers, body=body)
+            status, hs, data = self._http.request(method, path, headers=headers, body=body, timeout_ms=15000)
             if self._is_gate(status, hs, data):
-                if self._pass_gate():
-                    status, hs, data = self._http.request(method, path, headers=headers, body=body)
+                # gate cookie is set on the POST response; host jar may not
+                # persist it, so escalate: host retry -> host+gate-cookie ->
+                # direct http with absorbed cookies (list pages are guest-ok).
+                self._pass_gate()
+                status, hs, data = self._http.request(method, path, headers=headers, body=body, timeout_ms=15000)
+                if self._is_gate(status, hs, data):
+                    gate_ck = "; ".join("%s=%s" % (k, v) for k, v in self._http.cookies.items()
+                                         if "site-gate" in k or "site-browse" in k)
+                    if gate_ck:
+                        status, hs, data = self._http.request(method, path, headers=headers, body=body,
+                                                              force_cookie=gate_ck, timeout_ms=15000)
+                if self._is_gate(status, hs, data):
+                    try:
+                        status, hs, data = self._http.request(method, path, headers=headers, body=body, direct=True)
+                    except Exception:
+                        pass
+            self._last_status = status
+            self._last_len = len(data or b"")
             return status, hs, data
 
     def _get_text(self, path, headers=None, cache_ttl=90, force=False):
@@ -570,6 +604,18 @@ class Spider(_BaseSpider):
                 },
                 body=payload,
             )
+            if status == 400:
+                # host may have mangled the JSON body; direct http is proven
+                # (anonymous r2/sessions return 200 with gate cookies only)
+                try:
+                    self._pass_gate()
+                    status, _, data = self._http.request(
+                        "POST", path,
+                        headers={"Origin": HOST, "Referer": referer or REFERER,
+                                 "Accept": "*/*"},
+                        body=payload, direct=True)
+                except Exception:
+                    pass
             if not data:
                 return status, {}
             try:
@@ -589,16 +635,34 @@ class Spider(_BaseSpider):
         s = html.unescape(s)
         return re.sub(r"\s+", " ", s).strip()
 
-    def _parse_cards(self, page):
+    @staticmethod
+    def _parse_date(raw):
+        m=re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})",str(raw or ""))
+        if not m: return None
+        try: return datetime.date(int(m.group(1)),int(m.group(2)),int(m.group(3)))
+        except Exception: return None
+    @classmethod
+    def _member_early(cls,date_raw,text="",is_ltx=False):
+        t=str(text or "")
+        if re.search(r"会员抢先|抢先\s*7\s*天|会员专享|early\s*access|member\s*early",t,re.I):
+            return True
+        ltx=is_ltx or bool(re.search(r"\bLTX\b|playbackEntry[^<]{0,80}ltx|ltx[^<]{0,80}playbackEntry",t,re.I))
+        if not ltx: return False
+        d=cls._parse_date(date_raw)
+        if not d: return False
+        age=(datetime.date.today()-d).days
+        return age<7
+    def _parse_cards(self, page, is_ltx=False):
         items = []
         seen = set()
+        self._last_hidden = 0
         pat = re.compile(
             r'<a\b([^>]*class="[^"]*work-card[^"]*"[^>]*)>([\s\S]*?)</a>'
         )
         for m in pat.finditer(page or ""):
             attrs = m.group(1)
             inner = m.group(2)
-            hm = re.search(r'href="/work/(\d+)"', attrs)
+            hm = re.search(r'href="[^"]*/work/(\d+)', attrs)
             if not hm:
                 continue
             wid = hm.group(1)
@@ -623,8 +687,13 @@ class Spider(_BaseSpider):
             )
             date = self._text(dm.group(1)).replace("发售", "").strip() if dm else ""
 
+            pm2 = re.search(r"([\d,]+)\s*次播放", inner)
+            plays = int(pm2.group(1).replace(",", "")) if pm2 else 0
             ready = ("is-ready" in inner) or ("有资源" in inner)
             sub = (("has"+"-chinese-subtitles") in inner) or ("中文字幕" in inner)
+            if self._member_early(date, inner, is_ltx=is_ltx):
+                self._last_hidden = getattr(self, "_last_hidden", 0) + 1
+                continue
 
             items.append(
                 {
@@ -635,7 +704,7 @@ class Spider(_BaseSpider):
                     "pic": pic,
                     "date": date,
                     "ready": ready,
-                    "sub": sub,
+                    "sub": sub, "plays": plays,
                 }
             )
         return items
@@ -705,8 +774,8 @@ class Spider(_BaseSpider):
             "type_id": LOGIN_TID,
             ("type_na"+"me"): "🔑 账号（已登录）" if self._login else "🔑 登录/粘贴 Cookie",
         }]
-        classes += [{"type_id": c[0], ('t'+'ype_name'): c[1]} for c in CATEGORIES]
-        classes += [{"type_id": "g_" + g[0], ('t'+'ype_name'): g[1]} for g in GENRE_CATS]
+        classes += [{"type_id": c[0], ('t'+'ype_name'): c[1]} for c in
+                    [("all","全部"),("zones","专区"),("makers","片商"),("genres","类别"),("ltx","LTX")]]
         result = {"class": classes, "list": []}
         try:
             page = self._get_text("/works")
@@ -722,6 +791,87 @@ class Spider(_BaseSpider):
     def homeVideoContent(self):
         return self.homeContent(False)
 
+
+    def _folders(self, pairs, remarks=""):
+        return {"list":[{"vod_id":i,"vod_name":n,"vod_pic":"","vod_remarks":remarks,"vod_tag":"folder"} for i,n in pairs],
+                "page":1,"pagecount":1,"limit":len(pairs),"total":len(pairs)}
+    def _sorted_items(self, fetch, sort, want_pg=1):
+        # 站方排序参数未实证 (discover/ltx 页被 gate 拦, 首页 chunk 只有
+        # 筛选与排序文案无参数名), 不猜参数。本地扩扫+翻页续扫:
+        # 第 N 页扫前 12*N 页 (上限 50 页) 后排序取第 N 段, 翻得越深扫得越全;
+        # 全量排序需扫完整个专区, 单次请求做不到, 故不假装全量。
+        items=[]; seen=set(); deadline=time.time()+35
+        max_scan=min(50,12*max(1,want_pg)); target=120*max(1,want_pg)
+        for pg in range(1,max_scan+1):
+            if items and time.time()>deadline:
+                break
+            try:
+                batch=fetch(pg)
+            except Exception:
+                batch=[]
+            fresh=[it for it in batch if it.get("id") and it["id"] not in seen]
+            for it in fresh:
+                seen.add(it["id"]); items.append(it)
+            if not batch and items:
+                break  # 后面没了/抓失败, 用已收集的
+            if len(items)>=target:
+                break
+        if sort=="date": items.sort(key=lambda x:x.get("date") or "",reverse=True)
+        elif sort=="hot": items.sort(key=lambda x:x.get("plays") or 0,reverse=True)
+        return items
+    def _empty_notice(self, is_ltx, hidden):
+        if is_ltx and hidden:
+            why="前几页都是 7 天内会员抢先 LTX, 已按要求隐藏 (%d 部), 往后翻或等到期" % hidden
+        elif is_ltx:
+            why="LTX 列表没取到条目 (HTTP %s, %s字节, 抓站失败/被盾/登录态), 换节点重试" % (getattr(self,"_last_status","?"), getattr(self,"_last_len","?"))
+        else:
+            why="没取到条目 (抓站失败/被盾), 换节点重试"
+        return {"list":[{"vod_id":"ltx" if is_ltx else "discover",
+                          "vod_name":"⚠ "+why,"vod_pic":"",
+                          "vod_remarks":"点此重试","vod_tag":"folder"}],
+                "page":1,"pagecount":1,"limit":1,"total":1}
+    def _list_path(self, path, pg, sort=""):
+        is_ltx="/zones/ltx" in path
+        hidden=[0]
+        # evidenced variants only: zone page with/without playable filter
+        variants=[path]
+        if "playable=1&" in path:
+            variants.append(path.replace("playable=1&",""))
+        def fetch(p):
+            for vp in variants:
+                page=self._get_text(vp % p)
+                cards=self._parse_cards(page, is_ltx=is_ltx)
+                items=[x for x in cards if x.get("ready")] or cards
+                hidden[0]+=getattr(self,"_last_hidden",0)
+                if items:
+                    return items
+            return []
+        if sort:
+            items=self._sorted_items(fetch,sort,pg)
+            if not items:
+                return self._empty_notice(is_ltx,hidden[0])
+            seg=60; part=items[(pg-1)*seg:pg*seg]
+            if not part:
+                return self._result([],pg,pg,limit=seg)
+            more=len(items)>pg*seg or pg<4
+            return self._result(part,pg,pg+1 if more else pg,limit=seg)
+        # 单页取一次 (旧版同页抓两遍); 整页被会员抢先隐藏时自动向后扫页补,
+        # 否则 LTX 首页只剩排序文件夹、看起来像没内容。
+        page=self._get_text(path % pg)
+        cards=self._parse_cards(page, is_ltx=is_ltx)
+        items=[x for x in cards if x.get("ready")] or cards
+        hidden[0]+=getattr(self,"_last_hidden",0)
+        pagecount=self._pagecount(page,pg)
+        if not items:
+            items=fetch(pg)  # variant path / gate retry
+            pagecount=max(pagecount,2) if items else pagecount
+        scanned=0
+        while not items and scanned<6 and pg+scanned<pagecount:
+            scanned+=1
+            items=fetch(pg+scanned)
+        if not items and pg==1:
+            return self._empty_notice(is_ltx,hidden[0])
+        return self._result(items,pg,pagecount)
     def categoryContent(self, tid, pg, filter, extend):
         try:
             pg = int(pg or 1)
@@ -743,6 +893,32 @@ class Spider(_BaseSpider):
             return {"list": [card], "page": 1, ("pa"+"gecount"): 1, "limit": 1, "total": 1}
         cap = 500 if self._login else MAX_GUEST_PAGE
         try:
+            if tid.startswith("search@"):
+                kk,sort=tid[7:].rsplit("~",1)
+                return self._list_path("/search?q="+kk+"&type=works&page=%d",pg,sort=sort)
+            if tid=="all":
+                return self._folders([("works","推荐"),("latest","最新"),("discover","发现·全部")],"全部")
+            if tid=="zones":
+                return self._folders([("ltx","LTX专区"),("discover","发现"),("works","推荐")],"专区")
+            if tid=="genres":
+                return self._folders([("g_"+g[0],g[1]) for g in GENRE_CATS],"类别")
+            if tid=="makers":
+                page=self._get_text("/works/makers")
+                pairs=[]; seen=set()
+                for m in re.finditer(r'href="/maker/([^"/]+)"[^>]*>([\s\S]*?)</a>',page or ""):
+                    n=self._text(m.group(2))
+                    if n and m.group(1) not in seen: seen.add(m.group(1)); pairs.append(("maker:"+m.group(1),n))
+                return self._folders(pairs or [("discover","片商列表暂未取到·先看发现")],"片商")
+            if tid=="discover" or tid=="latest":
+                return self._list_path("/discover?playable=1&page=%d",pg)
+            if tid.startswith("ltx~"):
+                return self._list_path("/zones/ltx?playable=1&page=%d",pg,sort=tid.split("~",1)[1])
+            if tid=="ltx":
+                r=self._list_path("/zones/ltx?playable=1&page=%d",pg)
+                if pg==1:
+                    sw=[{"vod_id":"ltx~"+v,"vod_name":"↕ 按"+n+"排序","vod_pic":"","vod_remarks":"LTX排序·翻页扩扫","vod_tag":"folder"} for v,n in (("date","时间"),("hot","热度"))]
+                    r["list"]=sw+r["list"]
+                return r
             if tid == "works":
                 if pg > 1:
                     return self._result([], 1, 1, limit=24)
@@ -811,7 +987,12 @@ class Spider(_BaseSpider):
                 return self._result([], max(1, pg - 1), max(1, pg - 1), limit=24)
             items = [x for x in self._parse_cards(page) if x.get("ready")]
             pagecount = self._pagecount(page, pg)
-            return self._result(items, pg, pagecount, limit=24)
+            r=self._result(items, pg, pagecount, limit=24)
+            if pg==1:
+                k=urllib.parse.quote(str(key or ""),safe="")
+                sw=[{"vod_id":"search@"+k+"~"+v,"vod_name":"↕ 按"+n+"排序","vod_pic":"","vod_remarks":"搜索排序·翻页扩扫","vod_tag":"folder"} for v,n in (("date","时间"),("hot","热度"))]
+                r["list"]=sw+r["list"]
+            return r
         except Exception:
             return {"list": [], "page": pg}
 
@@ -880,6 +1061,8 @@ class Spider(_BaseSpider):
         d[('code_'+'series')] = self._text(self._fact(sec, "番号系列"))
         d["label"] = self._text(self._fact(sec, "厂牌"))
         d["source"] = self._text(self._fact(sec, "来源编号")).split()[0] if self._text(self._fact(sec, "来源编号")) else ""
+        cm = re.search(r'r2PilotCodec\\?":\\?"([^"\\]+)', page or "")
+        d["codec"] = cm.group(1) if cm else ""
         d["genres"] = self._links(self._fact(sec, "类别"))
         d["actors"] = self._links(self._fact(sec, "出演者"))
         d["director"] = self._links(self._fact(sec, "导演"))
@@ -918,7 +1101,7 @@ class Spider(_BaseSpider):
             if not title:
                 title = code or vid
             name = ("%s %s" % (code, title)).strip() if code else title
-            src = d.get("source") or code or vid
+            src = code or d.get("source") or vid
             lines = []
             if code:
                 lines.append("番号: " + code)
@@ -952,10 +1135,15 @@ class Spider(_BaseSpider):
             # 导演只作为简介文字，不做可点击标签
             director_field = ",".join(d.get("director") or [])
             tag_ids = ",".join(["%s:%s" % (_safe_tag(n), c) for n, c in (d.get(('ge'+'nre_refs')) or [])])
+            early=self._member_early(d.get("date"), page)
+            if early:
+                lines.append("会员抢先: 新 LTX 7 天内仅会员可播，免费账号到期后可播")
             remarks = d.get("duration") or ""
+            if early:
+                remarks = ("会员抢先 · " + remarks) if remarks else "会员抢先"
             if "中文字幕" in page:
                 remarks = ("中字 · " + remarks) if remarks else "中字"
-            play_id = "%s|%s" % (vid, src)
+            play_id = "%s|%s|%s" % (vid, src, d.get("codec") or "")
             return {
                 "list": [
                     {
@@ -982,7 +1170,7 @@ class Spider(_BaseSpider):
         if not page:
             return ""
         d = self._parse_detail(page)
-        return d.get("source") or d.get("code") or ""
+        return d.get("code") or d.get("source") or ""
 
     def playerContent(self, flag, id, vipFlags):
         raw = str(id or "").strip()
@@ -995,10 +1183,10 @@ class Spider(_BaseSpider):
                 "url": raw,
                 "header": {('U'+'ser-Agent'): UA, "Referer": REFERER},
             }
-        if "|" in raw:
-            vid, code = raw.split("|", 1)
-        else:
-            vid, code = raw, ""
+        parts = raw.split("|")
+        vid = parts[0] if parts else ""
+        code = parts[1] if len(parts) > 1 else ""
+        codec = parts[2] if len(parts) > 2 else ""
         vid = vid.strip()
         code = code.strip()
         if not vid:
@@ -1008,14 +1196,22 @@ class Spider(_BaseSpider):
         work_id = int(vid) if vid.isdigit() else vid
 #‍​​‌‌​​​‌​​‌‌​‌​​​​‌‌‌​​‌​​‌‌​​​​​​‌‌​‌‌​​​‌‌​‌​​​​‌‌​‌‌​​​‌‌‌​​​​​‌‌​​​‌​​‌‌​‌‌‌‍
         work_ref = HOST + "/work/" + vid
+        attempts=[]
 
         # 线路 2：R2 直连 MP4（带签名，4 小时有效，无需 Cookie，优先）
         try:
+            import uuid as _uuid
+            r2_body = {"workId": work_id, "code": code,
+                       "attempt": str(_uuid.uuid4()),
+                       "avcPolicyVersion": 2, "startupVersion": 5}
+            if codec:
+                r2_body["codec"] = codec
+            # browser order: prepare (logged-in only, 401 anon is fine) then r2
+            self._post_json("/api/video/prepare",
+                            {"workId": work_id, "code": code}, referer=work_ref)
             status, data = self._post_json(
-                ('/'+'api/video/r2'),
-                {"workId": work_id, "code": code},
-                referer=work_ref,
-            )
+                ('/'+'api/video/r2'), r2_body, referer=work_ref)
+            attempts.append(("r2",status,data))
             if status == 200 and isinstance(data, dict):
                 file_url = data.get("fileUrl") or ""
                 if isinstance(file_url, str) and file_url.startswith("http"):
@@ -1036,6 +1232,7 @@ class Spider(_BaseSpider):
                 {"workId": work_id, "code": code},
                 referer=work_ref,
             )
+            attempts.append(("sessions",status,data))
             if status == 200 and isinstance(data, dict):
                 playlist = data.get(("pl"+"aylistUrl")) or ""
                 file_url = data.get("fileUrl") or ""
@@ -1068,7 +1265,19 @@ class Spider(_BaseSpider):
         except Exception:
             pass
 
-        return {"parse": 0, "jx": 0, "url": "", "header": {}}
+        # Visible, honest failure: member-early LTX is not a generic error.
+        early=False
+        try:
+            page=self._get_text("/work/%s" % vid, cache_ttl=300)
+            d=self._parse_detail(page)
+            early=self._member_early(d.get("date"), page)
+        except Exception:
+            pass
+        blob=" ".join(str(x[2]) for x in attempts).lower()
+        if early or any(k in blob for k in ("member","membership","premium","entitlement","会员","抢先")):
+            return {"parse":0,"jx":0,"url":"","header":{},"msg":"会员抢先：新 LTX 7 天内仅会员可播，免费账号暂不能播，到期后或开通会员再试"}
+        codes=",".join("%s HTTP %s" % (a[0],a[1]) for a in attempts) or "无响应"
+        return {"parse":0,"jx":0,"url":"","header":{},"msg":"取流失败（%s），请稍后重试或换节点" % codes}
 
     # ------------------------------------------------------------------
     def isVideoFormat(self, url):
