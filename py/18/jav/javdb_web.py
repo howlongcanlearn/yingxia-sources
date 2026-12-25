@@ -269,7 +269,11 @@ class Spider(_BaseSpider):
         seen = set()
         for m in re.finditer(r'<a[^>]+href="(/v/[A-Za-z0-9]+)"[^>]*>(.*?)</a>',
                              page_html or "", re.S):
-            vid, chunk = m.group(1)[3:], m.group(2)
+            vid = m.group(1)[3:]
+            # 榜单 .movie-list .item 结构里封面/标题未必在 <a> 内
+            # (EmbySkin fetchOfficialTop 按 .item 取 link/title/img),
+            # 取链接前后窗口一起解析, 否则整页被 "<img 不在 a 内" 滤空。
+            chunk = (page_html or "")[max(0, m.start() - 600):m.end() + 1500]
             if vid in seen or "<img" not in chunk:
                 continue
             seen.add(vid)
@@ -279,7 +283,10 @@ class Spider(_BaseSpider):
             code = _clean(code_m.group(1)) if code_m else ""
             title = _clean(title_m.group(1)) if title_m else code
             tags = [_clean(t) for t in re.findall(r'class="tag[^"]*"[^>]*>(.*?)</span>', chunk, re.S)]
-            remarks = " · ".join(x for x in [code] + tags if x)
+            meta_m = re.search(r'class="meta"[^>]*>(.*?)</div>', chunk, re.S)
+            score_m = re.search(r'class="score"[^>]*>(.*?)</div>', chunk, re.S)
+            remarks = " · ".join(x for x in [code, _clean(meta_m.group(1)) if meta_m else "",
+                                             _clean(score_m.group(1)) if score_m else ""] + tags if x)
             items.append({"vod_id": vid, "vod_name": title or code or vid,
                           "vod_pic": _html.unescape(pic_m.group(1)) if pic_m else "",
                           "vod_remarks": remarks})
@@ -358,10 +365,32 @@ class Spider(_BaseSpider):
         return {"list": items, "page": 1, "pagecount": 1,
                 "limit": len(items), "total": len(items)}
 
-    def _list_page(self, url, page, cnsub=""):
+    def _rank_notice(self, page_html, kind):
+        # 热播/TOP250 网页版是登录/VIP 墙 (EmbySkin 实证: 未登录
+        # /rankings/top 回 200 + JS 跳 /login; 热播被 302 到 /plans)。
+        # 空列表时给可见原因, 不再静默空 (ji 不要兜底, 但要看得见)。
+        html_text = page_html or ""
+        ck = getattr(self, "_cookie", "") or ""
+        if not ck or "REPLACE_WITH" in ck:
+            why = "ext 里没填 cookie (或是占位符), 这榜要登录才给看"
+        elif re.search(r"window\.location[^<]{0,80}/login|/login\b", html_text) and "/v/" not in html_text:
+            why = "站方跳登录页: cookie 已失效, 重新抓 cookie 填 ext"
+        elif "/plans" in html_text or re.search(r"pricing|升級.*VIP|升级.*VIP|VIP.*專享|VIP.*专享", html_text, re.I):
+            why = "站方 VIP 墙: 当前账号非 VIP, 网页版不给这榜"
+        elif not html_text:
+            why = "抓站失败 (超时/被盾), 换节点重试; sextb 与 challenges 同节点那套同样适用"
+        else:
+            why = "站方没返回榜单条目 (可能 VIP 墙或页面改版), 截图回来查"
+        label = "热播榜" if kind == "hot" else "TOP250"
+        return [{"vod_id": "notice@rank", "vod_name": "⚠ %s空: %s" % (label, why),
+                 "vod_pic": "", "vod_remarks": "不是源坏了, 是站方限制/登录态问题"}]
+
+    def _list_page(self, url, page, cnsub="", rank_kind=""):
         page_html, _ = self._get_text(url)
         items = self._parse_list(page_html)
-        if cnsub in ("1", "0"):
+        if rank_kind and not items:
+            items = self._rank_notice(page_html, rank_kind)
+        if cnsub in ("1", "0") and not (items and items[0].get("vod_id") == "notice@rank"):
             def _has_cnsub(it):
                 return bool(re.search(r"中字|字幕|cnsub|chinese\s*sub",
                                       (it.get("vod_name") or "") + " " +
@@ -670,7 +699,7 @@ class Spider(_BaseSpider):
             # 热播榜网页无分页参数, 只取第一页
             result = self._list_page(
                 self._host + path + "?" + urllib.parse.urlencode(params),
-                page, cnsub=cnsub)
+                page, cnsub=cnsub, rank_kind="hot")
             result["pagecount"] = 1
             return result
         elif tid == "top250":
@@ -708,7 +737,8 @@ class Spider(_BaseSpider):
         params["page"] = str(page)
         return self._list_page(
             self._host + path + "?" + urllib.parse.urlencode(params),
-            page, cnsub=cnsub)
+            page, cnsub=cnsub,
+            rank_kind="top250" if tid == "top250" else "")
 
     # 搜索分类 (网页 /search?f=, RSSHub/EmbySkin 实证): all 全部影片,
     # actor 演員, maker 片商, director 導演, series 系列, code 番號,
