@@ -145,7 +145,7 @@ class Spider(BaseSpider):
         if isinstance(ext, dict):
             self._proxy = str(ext.get("proxy") or "").strip()
         # API 主/备域名：先内置兜底，首次请求时从首页 window.ip/ip2 刷新
-        self._api_hosts = ["klan6.shop", "chinaevergreeen.com"]
+        self._api_hosts = ["chinaevergreeen.com", "meetlocal.shop", "klan6.shop"]
         self._api_ok = ""
         self._hosts_loaded = False
         self._genres = None
@@ -568,6 +568,33 @@ class Spider(BaseSpider):
             return {"list": [], "page": pg, "pagecount": pg,
                     "limit": self.PAGE_SIZE, "total": 0}
 
+    def _probe_stream(self, url, referer):
+        """播放前探直链: 真机出口上 wasabi 直链可能 404/403,
+        原样返回只会让播放器报 404; 探不到就切嗅探线。"""
+        try:
+            net = getattr(self, "net", None)
+            if net is not None:
+                r = net.req(url, {"headers": {"User-Agent": self.ua,
+                                              "Referer": referer},
+                                  "cookie": True, "timeout": 8000})
+                if isinstance(r, dict):
+                    code = r.get("code") or r.get("status") or 0
+                    text = r.get("content") or ""
+                    if isinstance(text, bytes):
+                        text = text.decode("utf-8", "ignore")
+                    return bool(text) and int(code or 0) < 400
+        except Exception:
+            pass
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": self.ua, "Referer": referer})
+            resp = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(
+                    context=ssl.create_default_context())).open(req, timeout=8)
+            return resp.status < 400 and bool(resp.read(256))
+        except Exception:
+            return False
+
     def playerContent(self, flag, id, vipFlags):
         try:
             play_id = str(id or "").rsplit("$", 1)[-1]
@@ -585,8 +612,19 @@ class Spider(BaseSpider):
                 m = re.match(r"(https?://[^/]+)", embed)
                 if m:
                     referer = m.group(1) + "/"
-                return {"parse": 0, "url": item["wasabi_url_1"],
-                        "header": {"User-Agent": self.ua, "Referer": referer}}
+                if self._probe_stream(item["wasabi_url_1"], referer):
+                    return {"parse": 0, "url": item["wasabi_url_1"],
+                            "header": {"User-Agent": self.ua, "Referer": referer}}
+                # 直链在当前出口探不到(404/403): 切 embed 嗅探, 不报死链
+                embed_url = item.get("wasabi_embed_url") or ""
+                if embed_url:
+                    return {"parse": 1, "url": embed_url,
+                            "header": {"User-Agent": self.ua,
+                                       "Referer": self.host + "/home"}}
+                if item.get("missav_video"):
+                    return self.playerContent(flag, "%s|missav" % mid, vipFlags)
+                return {"parse": 0, "url": "",
+                        "msg": "Manko 直链在当前网络不可用(404/403)，无嗅探线"}
             if kind == "missav" and item.get("missav_video"):
                 return {"parse": 0, "url": item["missav_video"],
                         "header": {"User-Agent": self.ua,
