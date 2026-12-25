@@ -79,6 +79,15 @@
 # 新建集只给不存在的名字 (归一化比对去计数/空格, 精确比对漏判
 # 标签带计数时点新建撞名报错); 旧详情/竞态点新建同名或服务端
 # 回撞名错误时, 自动改存入已有同名清单, 不再报错。
+# 2026-12-25 清单仍全空 (ji 真机: 已有「映匣收藏」仍显示新建集):
+# 详情存入清单是 #modal-save-list 弹窗复选框 + 勾选即 AJAX
+# (EmbySkin 实证: save_video_to_list, body {video_id,checked,list_id}),
+# 不是带 action 的表单, 旧 _parse_save_list_form 恒空。修: 弹窗复选框
+# 多维取 id (data-list-id/id=list_x/name[x]/value) + label 名/勾选态,
+# 再抓 /users/lists 索引页 (list_detail?id= 链接, EmbySkin 实证结构)
+# 枚举已有清单合并, 同名新建集隐藏; 存入走弹窗/详情里发现的
+# save_video_to_list 地址 POST JSON, 无发现才回落旧表单, 都没有
+# 可见报错不猜端点。新建后也靠 /users/lists 重枚举找 id 再存入。
 import base64
 import html as _html
 import json
@@ -947,7 +956,7 @@ class Spider(_BaseSpider):
                 tag_links.append((q, name))
         tags = [n for _, n in tag_links]
         # 存入清单弹窗里的现有清单 (id+名+是否已勾选), 收藏同步线用
-        user_lists = self._parse_save_list_form(page_html)[1]
+        user_lists = self._all_user_lists(page_html)
         magnet_items = self._parse_magnets(page_html)
         magnets = len(magnet_items)
         magnet_login = (not magnet_items and "magnets-content" in page_html
@@ -1126,6 +1135,129 @@ class Spider(_BaseSpider):
         return ""
 
     @staticmethod
+    def _attr(tag, name):
+        m = re.search(r'\b%s=["\']([^"\']*)' % re.escape(name), tag or "", re.I)
+        return _html.unescape(m.group(1)) if m else ""
+
+    @staticmethod
+    def _checkbox_list_id(tag):
+        for attr in ("data-list-id", "data-id", "data-list_id"):
+            v = Spider._attr(tag, attr)
+            if v:
+                return v
+        m = re.search(r'list[_-]([A-Za-z0-9_-]+)', Spider._attr(tag, "id"), re.I)
+        if m:
+            return m.group(1)
+        m = re.search(r'\[([A-Za-z0-9_-]+)\]', Spider._attr(tag, "name"))
+        if m and m.group(1) not in ("ids", "list_ids", "list_id"):
+            return m.group(1)
+        v = Spider._attr(tag, "value")
+        return v if v and v not in ("on", "1", "0", "true", "false") else ""
+
+    @staticmethod
+    def _parse_modal_lists(page_html):
+        """#modal-save-list 弹窗复选框 -> [(id, 名, 已勾选)]。
+        弹窗可能不在 form 里, id 位置多变 (EmbySkin extractListIdFromCheckbox
+        实证的几种), 名在包裹 label / label[for] / 紧随文本里。"""
+        h = page_html or ""
+        m = re.search(r'id=["\']modal-save-list["\']', h)
+        scope = h[m.start():m.start() + 60000] if m else h
+        labels_for = {}
+        for lm in re.finditer(r'<label[^>]*\bfor=["\']([^"\']+)["\'][^>]*>(.*?)</label>',
+                              scope, re.S | re.I):
+            labels_for[lm.group(1)] = _clean(re.sub(r'<input[^>]*>', '', lm.group(2)))
+        out, seen = [], set()
+        for im in re.finditer(r'<input[^>]+type=["\']checkbox["\'][^>]*>', scope, re.I):
+            tag = im.group(0)
+            lid = Spider._checkbox_list_id(tag)
+            if not lid or lid in seen:
+                continue
+            if not m and "list" not in (Spider._attr(tag, "name") + tag).lower():
+                continue
+            seen.add(lid)
+            name = labels_for.get(Spider._attr(tag, "id"), "")
+            if not name:
+                tail = scope[im.end():im.end() + 400]
+                lm = re.match(r'\s*(?:<[^>]+>\s*)*([^<]{1,60})', tail)
+                name = _clean(lm.group(1)) if lm else ""
+            if not name:
+                head = scope[max(0, im.start() - 400):im.start()]
+                lm = re.search(r'<label[^>]*>(?:(?!</label>).)*$', head, re.S | re.I)
+                name = _clean(re.sub(r'<[^>]+>', ' ', lm.group(0))) if lm else ""
+            out.append((lid, name or lid, bool(re.search(r'\bchecked\b', tag))))
+        return out
+
+    @staticmethod
+    def _parse_user_lists_page(page_html):
+        """/users/lists 索引页 -> [(id, 名, False)]; 链接 list_detail?id=
+        或 /lists/<id>, 排除 remove/edit/favorite 动作链接。"""
+        out, seen = [], set()
+        for m in re.finditer(r'<a[^>]+href=["\']([^"\']*(?:list_detail\?id=|/lists/)([A-Za-z0-9_-]+)[^"\']*)["\'][^>]*>(.*?)</a>',
+                             page_html or "", re.S | re.I):
+            href, lid, name = m.group(1), m.group(2), _clean(m.group(3))
+            if lid in seen or not name:
+                continue
+            if re.search(r'remove_list|edit_list|favorite_lists', href):
+                continue
+            name = re.sub(r'[\s·]*[（(]\d+[）)]\s*$', '', name).strip()
+            if not name:
+                continue
+            seen.add(lid)
+            out.append((lid, name, False))
+        return out
+
+    def _fetch_user_lists(self):
+        ck = getattr(self, "_cookie", "") or ""
+        if not ck or "REPLACE_WITH" in ck:
+            return []
+        out, seen = [], set()
+        for page in range(1, 6):
+            try:
+                page_html, _ = self._get_text(
+                    self._host + "/users/lists" +
+                    (("?page=" + str(page)) if page > 1 else ""))
+            except Exception:
+                break
+            got = self._parse_user_lists_page(page_html)
+            new = [x for x in got if x[0] not in seen]
+            for x in new:
+                seen.add(x[0]); out.append(x)
+            if not new or "pagination-next" not in (page_html or ""):
+                break
+        return out
+
+    @staticmethod
+    def _merge_lists(*groups):
+        out, pos = [], {}
+        for group in groups:
+            for lid, name, checked in group or []:
+                if lid in pos:
+                    i = pos[lid]
+                    old_name, old_checked = out[i][1], out[i][2]
+                    out[i] = (lid, name if (name and name != lid) else old_name,
+                              bool(checked or old_checked))
+                else:
+                    pos[lid] = len(out)
+                    out.append((lid, name, bool(checked)))
+        return out
+
+    def _all_user_lists(self, page_html):
+        return self._merge_lists(self._parse_save_list_form(page_html)[1],
+                                 self._parse_modal_lists(page_html),
+                                 self._fetch_user_lists())
+
+    @staticmethod
+    def _discover_save_list_url(page_html):
+        """详情/弹窗里发现 save_video_to_list 地址 (data-*-url-value/href/
+        action 等属性值), 不猜路径; 无发现回 ''。"""
+        for v in re.findall(r'["\']([^"\']*save_video_to_list[^"\']*)["\']',
+                            page_html or ""):
+            v = _html.unescape(v).strip()
+            if v and " " not in v:
+                return v
+        return ""
+
+    @staticmethod
     def _parse_save_list_form(page_html):
         """回 (form dict|None, [(list_id, 名, 已勾选)]); form 含 action/隐藏字段/复选框名。"""
         lists = []
@@ -1231,6 +1363,67 @@ class Spider(_BaseSpider):
         except Exception as e:
             return 0, str(e)
 
+    def _post_json(self, url, obj, referer, csrf):
+        headers = {"User-Agent": UA, "Referer": referer, "Origin": self._host,
+                   "X-Requested-With": "XMLHttpRequest",
+                   "Accept": "application/json, text/javascript, */*; q=0.01",
+                   "Content-Type": "application/json; charset=UTF-8"}
+        if getattr(self, "_cookie", ""):
+            headers["Cookie"] = self._cookie
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        net = getattr(self, "net", None)
+        if net is not None:
+            try:
+                r = net.req(url, {"headers": headers, "cookie": True,
+                                  "timeout": 30000, "method": "post",
+                                  "postType": "json", "data": obj})
+                if isinstance(r, dict):
+                    text = r.get("content") or ""
+                    if isinstance(text, bytes):
+                        text = text.decode("utf-8", "ignore")
+                    return int(r.get("code") or 0), text
+            except Exception:
+                pass
+        try:
+            import requests
+            r = requests.post(url, headers=headers, json=obj, timeout=20,
+                              allow_redirects=False)
+            return r.status_code, r.text or ""
+        except Exception as e:
+            return 0, str(e)
+
+    def _save_to_list(self, vid, target, page_html, csrf, detail_url,
+                      form, lists, via_existing):
+        """存入已有清单: 先弹窗发现的 save_video_to_list JSON 接口
+        (body 形状 EmbySkin 实证), 无发现回落旧表单; 都没有可见报错。"""
+        name = next((n for lid, n, _c in lists if lid == target), target)
+        ok = ("已存入已有清单「%s」" % name) if via_existing else \
+            ("已存入清单「%s」" % name)
+        save_url = self._discover_save_list_url(page_html)
+        if save_url:
+            if save_url.startswith("/"):
+                save_url = self._host + save_url
+            code, text = self._post_json(
+                save_url, {"video_id": vid, "checked": True, "list_id": target},
+                detail_url, csrf)
+            return self._sync_result(code, text, ok)
+        if form:
+            pairs = list(form["hidden"])
+            if not dict(pairs).get("authenticity_token"):
+                pairs.append(("authenticity_token", csrf))
+            for _n, val, checked in form["boxes"]:
+                if checked or val == target:
+                    pairs.append((form["box_name"], val))
+            action = form["action"]
+            if action.startswith("/"):
+                action = self._host + action
+            code, text = self._post_form(action, pairs, detail_url)
+            return self._sync_result(code, text, ok)
+        return {"parse": 0, "url": "", "header": {},
+                "msg": ("存入清单失败: 详情页没找到存入清单接口/表单 "
+                        "(弹窗结构可能又变了), 没有提交, 截图回来")}
+
     def _sync_result(self, code, text, ok_msg):
         if code in (200, 201, 204, 302, 303) and not re.search(
                 r"sign_in|請先登入|请先登录", text or ""):
@@ -1301,14 +1494,17 @@ class Spider(_BaseSpider):
             return self._sync_result(
                 code, text, "已收藏该%s, 账号收藏%s里可见" % (label, label))
         if kind in ("list", "newlist"):
-            form, lists = self._parse_save_list_form(page_html)
+            form, form_lists = self._parse_save_list_form(page_html)
+            lists = self._merge_lists(form_lists,
+                                      self._parse_modal_lists(page_html),
+                                      self._fetch_user_lists())
             target = parts[2] if kind == "list" and len(parts) > 2 else ""
-            via_existing = False
+            via_existing = kind == "list"
             if kind == "newlist":
                 list_name = (urllib.parse.unquote(parts[2])[:40].strip()
                              if len(parts) > 2 else "") or "映匣收藏"
-                # 已有同名 (归一化比对): 不新建, 直接存入已有清单。
-                # 详情已隐藏这类新建集, 这里兜住旧详情/竞态点进来的。
+                # 已有同名 (弹窗+/users/lists 枚举, 归一化比对): 不新建,
+                # 直接存入已有清单。详情已隐藏这类新建集, 这里兜旧详情。
                 target = self._find_list(lists, list_name)
                 via_existing = bool(target)
                 if not target:
@@ -1323,49 +1519,31 @@ class Spider(_BaseSpider):
                     if action.startswith("/"):
                         action = self._host + action
                     code, text = self._post_form(action, pairs, detail_url)
-                    # 服务端撞名 (竞态/标签没解析出已有清单): 不报错,
-                    # 重抓详情找到同名清单改存入已有。
                     dup = bool(re.search(
                         r"已存在|已经存在|重複|重复|名稱已被|名称已被|"
                         r"has already been taken|already exists",
                         text or "", re.I))
                     res = self._sync_result(code, text, "已新建清单「%s」" % list_name)
-                    if dup or "✅" not in res["msg"]:
-                        page_html, _ = self._get_text(detail_url)
-                        csrf = self._csrf(page_html) or csrf
-                        form, lists = self._parse_save_list_form(page_html)
-                        target = self._find_list(lists, list_name)
-                        if not target:
+                    # 无论新建成功/撞名, 都重枚举 /users/lists 找 id 再存入
+                    # (详情弹窗未必刷出, 旧版只重抓详情恒找不到)。
+                    page_html, _ = self._get_text(detail_url)
+                    csrf = self._csrf(page_html) or csrf
+                    form, form_lists = self._parse_save_list_form(page_html)
+                    lists = self._merge_lists(
+                        form_lists, self._parse_modal_lists(page_html),
+                        self._fetch_user_lists())
+                    target = self._find_list(lists, list_name)
+                    if not target:
+                        if dup or "✅" not in res["msg"]:
                             return res
-                        via_existing = True
-                    else:
-                        page_html, _ = self._get_text(detail_url)
-                        csrf = self._csrf(page_html) or csrf
-                        form, lists = self._parse_save_list_form(page_html)
-                        target = self._find_list(lists, list_name)
-                        if not target:
-                            return {"parse": 0, "url": "", "header": {},
-                                    "msg": "清单已建但详情页还没刷出, 重进详情点「存入已有清单「%s」」" % list_name}
-            if not form:
-                return {"parse": 0, "url": "", "header": {},
-                        "msg": "存入清单失败: 详情页未找到存入清单表单 (可能未登录), 重进详情再点"}
+                        return {"parse": 0, "url": "", "header": {},
+                                "msg": "清单已建但清单页还没刷出, 重进详情点「存入已有清单「%s」」" % list_name}
+                    via_existing = dup
             if not target:
                 return {"parse": 0, "url": "", "header": {},
                         "msg": "存入清单失败: 没找到目标清单, 重进详情再点"}
-            pairs = list(form["hidden"])
-            if not dict(pairs).get("authenticity_token"):
-                pairs.append(("authenticity_token", csrf))
-            for _n, val, checked in form["boxes"]:
-                if checked or val == target:
-                    pairs.append((form["box_name"], val))
-            action = form["action"]
-            if action.startswith("/"):
-                action = self._host + action
-            name = next((n for lid, n, _c in lists if lid == target), target)
-            code, text = self._post_form(action, pairs, detail_url)
-            ok = ("已存入已有清单「%s」" % name) if via_existing else \
-                ("已存入清单「%s」" % name)
-            return self._sync_result(code, text, ok)
+            return self._save_to_list(vid, target, page_html, csrf,
+                                      detail_url, form, lists, via_existing)
         return {"parse": 0, "url": "", "header": {}, "msg": "未知同步动作"}
 
     # ---------- 磁力解析 + 网盘离线 ----------
