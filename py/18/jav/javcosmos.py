@@ -456,7 +456,9 @@ class Spider(BaseSpider):
         if not real:
             if is_ltx or has_resource:
                 label = ("LTX·取流播放" if is_ltx else "取流播放")
-                episodes = [(50, label,
+                episodes = [(50, label + "·嗅探",
+                             "sniff:%s:%s" % (wid, "ltx" if is_ltx else "std")),
+                            (55, label + "·诊断",
                              "login:%s:%s" % (wid, "ltx" if is_ltx else "std"))] \
                     + [e for e in episodes if e[0] >= 90]
             else:
@@ -572,6 +574,13 @@ class Spider(BaseSpider):
             return {"parse": 0,
                     "msg": "javcosmos 播放接口未返回地址 (HTTP %s)，未做兜底"
                            % (res["code"] or "?")}
+        if raw.startswith("sniff:"):
+            wid = raw.split(":")[1] if ":" in raw else ""
+            # Browser plays free: stream loads in page JS. Yingxia sniff
+            # (parse=1) opens detail in webview with per-site cookies and
+            # intercepts m3u8/mp4.
+            return {"parse": 1, "url": HOST + "/work/" + wid,
+                    "header": {"User-Agent": UA, "Referer": HOST + "/zh-CN"}}
         if raw.startswith("login:"):
             # No ext-presence gate: Yingxia per-site cookies are injected by
             # host net.req (cookie:True) and are invisible to this script.
@@ -633,6 +642,18 @@ class Spider(BaseSpider):
                     if media:
                         return {"parse": 0, "url": media,
                                 "header": self._play_headers(media)}
+            # RSC payload fetch (Next.js): stream props may only be there
+            for mode, use_ext, extra in passes:
+                rsc = self._fetch("/work/" + wid + "?_rsc=1",
+                                  referer=HOST + "/zh-CN",
+                                  use_ext_cookie=use_ext,
+                                  extra_headers=dict(extra or {}, RSC="1", **{"Next-Router-State-Tree": "%5B%22%22%2C%7B%7D%5D"}))
+                stages.append("%sRSC HTTP %s" % (mode, rsc["code"] or "?"))
+                t = rsc["text"].replace("\\u0026", "&").replace("\\u002f", "/").replace("\\u002F", "/").replace("\\\\/", "/")
+                mm = re.search(r'https?://[^"\'\s<>\\]+\.(?:m3u8|mp4)(?:\?[^"\'\s<>\\]*)?', t, re.I)
+                if mm and not any(k in mm.group(0).lower() for k in ("trailer", "preview", "sample")):
+                    return {"parse": 0, "url": html_mod.unescape(mm.group(0)),
+                            "header": self._play_headers(mm.group(0))}
             names, missing = self._cookie_diag()
             stage = "；".join(stages)
             stage += "；ext cookie名:" + (",".join(names) if names else "无(走映匣按站cookie)")
