@@ -11,9 +11,12 @@
 # 线路 (源·线, 如 sextb·F4/sextb·SW; 5 线程总预算 25s, 按番号缓存,
 # 展开失败/超时回落该源单线)。已知 missav/Jable/18av 展开失败时
 # 仍走直连, 其余通用搜索->详情->播放 (LTX 优先 + 详情番号验证)。
-# 展开排序 (ji 2026-12-18 二级分类): 一级 LTX > 破解 > 普通 > 磁力
-# (磁力线不变, 恒在最后); 非磁力每类最多 10 个源, 每源只留最高画质
-# 一条线, 类内先画质高->低、再网站响应速度快->慢, 线名标
+# 展开排序 (ji 2026-12-18 二级分类, 2026-12-25 修订): MissAV/
+# GetAV/SupJav/Jable 四源置最前 (其内 LTX > 破解 > 普通, 再画质),
+# 其余源 LTX > 破解 > 普通 > 磁力 (磁力线不变, 恒在最后); 非磁力
+# 每类最多 10 个源, 一源多条 >=1080 档线全放 (额外高清线不占
+# 类 cap 名额), 1080 以下每源只留最佳一条, 类内先画质高->低、
+# 再网站响应速度快->慢, 线名标
 # [LTX·1080p]/[破解·720p]/[普通·画质未知]。候选是线级+集级:
 # 有些源 (GetAV) 单 flag 下挂多集名版本 (正片1080/uc-u_4k/
 # uc-ltx_1080p...), 只看 flag 首集会漏掉 LTX 集; 版本/画质集名
@@ -37,10 +40,10 @@
 # 无标记才继承选中版本标题/备注/类别: LTX > 破解/减码/reducing
 # mosaic/无码流出等标记 > 普通。选片同序。预览-only
 # 沉普通类末尾并标预览; 没找到/超时回落单线沉普通类末尾补位。
-# 展开调度: 已知 LTX/破解强源 (javfuz/javyw/sextb/tbjav/topjav)
-# 先跑占满首波 5 线程, 再优先五源, 其余目录序 (否则冷缓存 25s
+# 展开调度: 置顶四源先跑, 再已知 LTX/破解强源
+# (javfuz/javyw/sextb/tbjav/topjav), 其余目录序 (否则冷缓存 25s
 # 预算里排后的 LTX 源被慢源饿死, 详情里一个 LTX 都没有)。单源
-# 搜索->详情分级封顶 (强源/优先 22s、普通 12s)、探测与展开
+# 搜索->详情分级封顶 (置顶/强源 22s、普通 12s)、探测与展开
 # 合计封顶约 20s, 防慢源占死线程。
 # 目录双读失败回落写死清单: jsDelivr 分支树是搬家前旧快照 (无 jav
 # 子目录), GitHub API 未登录限流 60/时, VPN 共享出口两条路可同时
@@ -2734,8 +2737,11 @@ class Spider(_BaseSpider):
     # 排 sextb 前 (API 快); 123AV 有 uncensored-leaked 版, 排强源末。
     _STRONG_SOURCES = ("javfuz.py", "javyw.py", "getav.py", "sextb.py",
                        "tbjav.py", "topjav.py", "123av18.py")
-    # LTX 之后固定优先的源 (按此序, 找到该番号才占位)
-    _PREFERRED = ("missav.py", "jable.py", "18av.py", "supjav.py", "getav.py")
+    # ji 2026-12-25: MissAV/GetAV/SupJav/Jable 放最前面 (展开调度
+    # 也最先跑, 免得冷缓存预算里被慢源饿死), 其内 LTX 优先、再
+    # 画质; 其余源仍 LTX > 破解 > 普通。_PREFERRED 保留作别名。
+    _FRONT_SOURCES = ("missav.py", "getav.py", "supjav.py", "jable.py")
+    _PREFERRED = _FRONT_SOURCES
     # 单源搜索->详情封顶 (分级): ThisAV 实测 84s 占死一个展开
     # 线程, 普通源 12s 封顶早放行给排队源; 强源/优先源是首波
     # 重点, 给 22s 余量 (真机慢站搜索+详情两次请求), 不为腾位
@@ -2756,14 +2762,21 @@ class Spider(_BaseSpider):
             return self._EXPAND_RESOLVE_TIMEOUT_STRONG
         return self._EXPAND_RESOLVE_TIMEOUT
 
+    def _front_index(self, fname):
+        try:
+            return self._FRONT_SOURCES.index(
+                str(self._canon_source(fname) or "").lower())
+        except ValueError:
+            return len(self._FRONT_SOURCES)
+
     def _schedule_key(self, fname, idx):
-        """展开调度序: 强源 (0) > 优先五源 (1) > 其余目录序 (2)。"""
+        """展开调度序: 置顶四源 (0) > LTX/破解强源 (1) > 其余 (2)。"""
+        pref = self._front_index(fname)
+        if pref < len(self._FRONT_SOURCES):
+            return 0, pref, idx
         low = str(self._canon_source(fname) or "").lower()
         if low in self._STRONG_SOURCES:
-            return 0, self._STRONG_SOURCES.index(low), idx
-        pref = self._preferred_index(fname)
-        if pref < len(self._PREFERRED):
-            return 1, pref, idx
+            return 1, self._STRONG_SOURCES.index(low), idx
         return 2, 0, idx
 
     def _record_elapsed(self, key, started):
@@ -2985,7 +2998,7 @@ class Spider(_BaseSpider):
         return candidates
 
     def _line_quality_score(self, fname, flag, url_group=""):
-        """单条内部线的可播画质分 (优先五源多线只留最高分一条)。
+        """单条内部线的可播画质分 (选线比类+画质, >=1080 档多线全留)。
 
         显式分辨率 (线名/集名/播放地址的 numresolution 等) 优先;
         无标记时 0 分, 同分保持源内原序 —— 原序是源作者排的可播
@@ -3575,12 +3588,17 @@ class Spider(_BaseSpider):
         probed.update(boxes)
         return probed
 
-    def _collapse_preferred(self, fname, expanded, code=""):
-        """多线结果只留一条: 先版本类 (LTX 集胜普通高画质), 再画质。
+    # >=1080 档门槛: 实探短边/标记分 >=1000 即 1080 档 (supjav TV
+    # 内部 1000 分实为 1080, 实探 1000 高同属此档), 不冒充更高档。
+    _HIGH_QUALITY_MIN = 1000
 
-        _expand_one_inner 已折叠为单候选; 这里兜住旧缓存/外部注入
-        的多线结果, 保证 cap 分配前每源恒为单线。旧版只比画质,
-        普通 1080 会把 LTX 720 折掉。"""
+    def _collapse_preferred(self, fname, expanded, code=""):
+        """多线结果保留规则 (ji 2026-12-25): 最佳一条 (先版本类,
+        LTX 集胜普通高画质, 再画质) + 其余全部 >=1080 档线;
+        1080 以下只留最佳一条。相关推荐线永不保留。
+
+        _expand_one_inner 已按此选线; 这里兜住旧缓存/外部注入的
+        多线结果。"""
         if not expanded or len(expanded) <= 1:
             return expanded
         kept = [pair for pair in expanded
@@ -3592,7 +3610,7 @@ class Spider(_BaseSpider):
         line_cat = getattr(self, "_line_category", None) or {}
         qmap = getattr(self, "_line_quality", None) or {}
 
-        def rank(i):
+        def info(i):
             label, cand_key = expanded[i]
             cat = line_cat.get((fname, str(code or "").upper(), cand_key))
             if cat is None:
@@ -3600,8 +3618,13 @@ class Spider(_BaseSpider):
             got = qmap.get((fname, str(code or "").upper(), cand_key))
             q = got[0] if isinstance(got, (list, tuple)) and got else (
                 got or self._line_quality_score(fname, label))
-            return (cat, -q, i)
-        return [expanded[min(range(len(expanded)), key=rank)]]
+            return cat, q or 0
+
+        order = sorted(range(len(expanded)),
+                       key=lambda i: (info(i)[0], -info(i)[1], i))
+        best_i = order[0]
+        return [expanded[i] for i in order
+                if i == best_i or info(i)[1] >= self._HIGH_QUALITY_MIN]
 
     def _expand_one_inner(self, name, fname, code, key, expand_cache):
         # 搜索->详情封顶 (见 _EXPAND_RESOLVE_TIMEOUT): daemon 线程
@@ -3678,17 +3701,40 @@ class Spider(_BaseSpider):
                     q, 1 if verified else 0, bw,
                     -cand["flag_i"], -cand["ep_j"])
         best = max(candidates, key=best_key)
-        if best["kind"] == "ep":
-            label = name + "·" + (best["ep_name"] or best["flag"]
-                                  or ("线路%d" % (best["flag_i"] + 1)))
-        elif count == 1 and not best["preview"] and not best["related"]:
-            label = name
-        else:
-            line = best["flag"] or ("线路%d" % (best["flag_i"] + 1))
-            if best["preview"] and not self._is_preview_label(line):
+        # ji 2026-12-25: 一源多条 >=1080 档线全放, 1080 以下只留
+        # 最佳一条。额外高清线不得是预览/相关推荐/分段 (分段只是
+        # 前半段, 画质再高也不冒充全片线; 分段为唯一最佳时仍保留
+        # 并在排序时降权, 见 best_key)。
+        selected = [best]
+        if not best["preview"] and not best["related"]:
+            for cand in sorted(candidates, key=best_key, reverse=True):
+                if cand is best or cand["preview"] or cand["related"] \
+                        or cand.get("segmented"):
+                    continue
+                if line_quality(cand)[0] >= self._HIGH_QUALITY_MIN:
+                    selected.append(cand)
+
+        def cand_label(cand):
+            if cand["kind"] == "ep":
+                return name + "·" + (cand["ep_name"] or cand["flag"]
+                                     or ("线路%d" % (cand["flag_i"] + 1)))
+            if count == 1 and len(selected) == 1 \
+                    and not cand["preview"] and not cand["related"]:
+                return name
+            line = cand["flag"] or ("线路%d" % (cand["flag_i"] + 1))
+            if cand["preview"] and not self._is_preview_label(line):
                 line = line + "（预览）" if count > 1 else "预览（非完整版）"
-            label = name + "·" + line
-        lines = [(label, best["key"])]
+            return name + "·" + line
+
+        lines, seen_labels = [], {}
+        for cand in selected:
+            label = cand_label(cand)
+            if label in seen_labels:
+                seen_labels[label] += 1
+                label = "%s#%d" % (label, seen_labels[label])
+            else:
+                seen_labels[label] = 1
+            lines.append((label, cand["key"]))
         qmap = getattr(self, "_line_quality", None)
         if qmap is None:
             qmap = self._line_quality = {}
@@ -3719,8 +3765,8 @@ class Spider(_BaseSpider):
                     for _, (name, fname) in ordered
                     for line in single(name, fname)][:10]
         results = {}
-        # 展开调度顺序: LTX/破解强源先跑 (首波占满 5 线程), 再
-        # 优先五源, 其余保持目录序。旧版优先五源先跑、强源按目录
+        # 展开调度顺序: 置顶四源先跑, 再 LTX/破解强源, 其余保持
+        # 目录序。旧版强源按目录
         # 序排在 13 名后, 冷缓存 25s 预算里被慢源饿死, 详情里一个
         # LTX 都没有 (SNOS-334 实测), 第二次打开靠缓存才出现。
         schedule = [pair[1] for pair in sorted(
@@ -3769,75 +3815,88 @@ class Spider(_BaseSpider):
                         results[(name, fname)] = self._expand_one(name, fname, code)
                     finally:
                         self._record_elapsed((fname, code.upper()), started)
-        # 二级分类 (ji 2026-12-18): 一级 LTX(0) > 破解(1) > 普通(2),
-        # 磁力在详情组装处恒排最后不变。每类最多 10 个源 (每源已
-        # 折叠为最高画质一条), 类内画质高->低、响应速度快->慢。
-        # 预览-only 与没找到/超时回落沉普通类末尾 (found 标记区分,
-        # 不抢正片名额; 类内仍按画质/速度排)。
+        # 排序 (ji 2026-12-25): 置顶四源 MissAV/GetAV/SupJav/Jable
+        # 最前, 其内 LTX(0) > 破解(1) > 普通(2) 再画质; 其余源同
+        # 类序再画质; 磁力在详情组装处恒排最后不变。每类最多 10
+        # 个源, 一源多条 >=1080 档线全放且额外线不占 cap 名额
+        # (同源同类只计一次), 1080 以下每源一条。预览-only 与
+        # 没找到/超时回落沉普通类末尾, 置顶源也不例外, 不抢正片
+        # 名额。
         elapsed_map = getattr(self, "_expand_elapsed", None) or {}
         cat_map = getattr(self, "_vod_category", None) or {}
         qmap = getattr(self, "_line_quality", None) or {}
+        line_cat_map = getattr(self, "_line_category", None) or {}
         CAT_NAMES = ("LTX", "破解", "普通")
 
-        def quality_of(fname, expanded):
+        def quality_of(fname, cand_key):
             """-> (画质分, 已实探, 码率); 兼容旧缓存的纯 int 分。"""
-            if not expanded:
-                return 0, False, 0
-            got = qmap.get((fname, code.upper(), expanded[0][1]))
+            got = qmap.get((fname, code.upper(), cand_key))
             if isinstance(got, (list, tuple)) and got:
                 return (got[0] or 0,
                         bool(got[1]) if len(got) > 1 else False,
                         got[2] if len(got) > 2 else 0)
             return got or 0, False, 0
 
-        def classify(name, fname):
-            expanded = self._collapse_preferred(
-                fname, results.get((name, fname)), code)
-            if expanded and not all(
-                    self._is_preview_label(label)
-                    or self._is_related_label(label)
-                    for label, _ in expanded):
-                line_cat = getattr(self, "_line_category", None) or {}
-                cat = line_cat.get((fname, code.upper(), expanded[0][1]))
-                if cat is None:
-                    cat = cat_map.get((fname, code.upper()))
-                if cat is None:
-                    cat = 0 if self._source_rank(fname, code) < 2 else 2
-                return cat, 0, expanded
-            # 预览-only / 没找到 / 超时: 普通类末尾补位
-            return 2, 1, expanded
-
         entries = []
         for idx, (name, fname) in enumerate(sources):
-            cat, sink, expanded = classify(name, fname)
+            expanded = self._collapse_preferred(
+                fname, results.get((name, fname)), code)
             elapsed = elapsed_map.get((fname, code.upper()),
                                       float("inf"))
-            # 沉底组里加载瞬间失败 (耗时约 0) 不得排第一: 真搜过
-            # 没找到/预览-only 的源耗时为实测秒数, 瞬间失败记 inf
-            # 沉到它们之后 (同组再按目录序)。
-            if sink and elapsed < 0.5:
-                elapsed = float("inf")
-            entries.append({
-                "idx": idx, "name": name, "fname": fname, "cat": cat,
-                "sink": sink, "expanded": expanded,
-                "quality": quality_of(fname, expanded),
-                "elapsed": elapsed,
-                # 沉底组内强源/优先源的回落单线优先占位: 冷启动
-                # 强源超时沉底时别被普通沉底源挤出普通类 cap 10
-                # (javyw 实测被截), 至少留一条可点线; 正片组不用。
-                "sink_tier": self._schedule_key(fname, idx)[0]
-                if sink else 0,
-            })
-        # 类内: 真实画质高->低 (同分实探优先), 再响应速度快->慢
-        entries.sort(key=lambda e: (e["cat"], e["sink"], -e["quality"][0],
-                                    0 if e["quality"][1] else 1,
-                                    e["sink_tier"], e["elapsed"],
-                                    e["idx"]))
-        lines, per_cat = [], [0, 0, 0]
+            front = self._front_index(fname)
+            base = {"idx": idx, "name": name, "fname": fname,
+                    "elapsed": elapsed,
+                    "front_tier": 0 if front < len(self._FRONT_SOURCES) else 1,
+                    "front_idx": front,
+                    "sink_tier": self._schedule_key(fname, idx)[0]}
+            playable = [pair for pair in (expanded or [])
+                        if not self._is_preview_label(pair[0])
+                        and not self._is_related_label(pair[0])]
+            if playable:
+                for line_no, (label, cand_key) in enumerate(playable):
+                    cat = line_cat_map.get(
+                        (fname, code.upper(), cand_key))
+                    if cat is None:
+                        cat = cat_map.get((fname, code.upper()))
+                    if cat is None:
+                        cat = 0 if self._source_rank(fname, code) < 2 else 2
+                    entries.append(dict(
+                        base, cat=cat, sink=0, label=label,
+                        cand_key=cand_key, line_no=line_no,
+                        quality=quality_of(fname, cand_key)))
+            else:
+                # 预览-only / 没找到 / 超时: 普通类末尾补位单线。
+                # 沉底组里加载瞬间失败 (耗时约 0) 不得排第一。
+                if elapsed < 0.5:
+                    base["elapsed"] = float("inf")
+                label, cand_key = (expanded[0] if expanded
+                                   else (name, "0"))
+                entries.append(dict(
+                    base, cat=2, sink=1, label=label, cand_key=cand_key,
+                    line_no=0, quality=quality_of(fname, cand_key)))
+        # 正片组: 置顶四源 > 版本类 (LTX>破解>普通) > 画质高->低
+        # (同分实探优先/码率) > 响应速度; 沉底组恒在正片之后,
+        # 组内调度层级/速度序 (强源回落单线优先占位, javyw 实测)。
+        entries.sort(key=lambda e: (
+            e["sink"],
+            e["front_tier"] if not e["sink"] else 0,
+            e["cat"] if not e["sink"] else 0,
+            -e["quality"][0] if not e["sink"] else 0,
+            0 if e["quality"][1] else 1,
+            -e["quality"][2],
+            e["sink_tier"] if e["sink"] else 0,
+            e["elapsed"], e["idx"], e["line_no"]))
+        lines, per_cat, counted = [], [0, 0, 0], set()
         for e in entries:
-            if per_cat[e["cat"]] >= 10:
-                continue
-            per_cat[e["cat"]] += 1
+            # cap 按源计: 同源同类额外 >=1080 线不占名额、不挤掉
+            # 其他源; 该源在该类首线才计一个名额。
+            count_key = (e["cat"], str(
+                self._canon_source(e["fname"]) or "").lower())
+            if count_key not in counted:
+                if per_cat[e["cat"]] >= 10:
+                    continue
+                counted.add(count_key)
+                per_cat[e["cat"]] += 1
             q, verified, _bw = e["quality"]
             if q > 0 and verified:
                 qlabel = "%dp" % q  # 实探实际短边, 如 1080p/720p
@@ -3845,18 +3904,14 @@ class Spider(_BaseSpider):
                 # 未验标记档位归一 (supjav TV 内部 1000 分实为 1080,
                 # 备用 -30 同理), 并标未验与实探区分
                 tier = next((t for t in (2160, 1440, 1080, 720, 540, 480, 360)
-                             if q >= t - 40), q)
+                             if q >= (1000 if t == 1080 else t - 40)), q)
                 qlabel = "%dp未验" % tier
             else:
                 qlabel = "画质未知"
             prefix = "[%s·%s] " % (CAT_NAMES[e["cat"]], qlabel)
-            if e["expanded"]:
-                label, line_idx = e["expanded"][0]
-                lines.append((prefix + label,
-                              "播放$dyn:%s:%s:%s" % (e["fname"], code, line_idx)))
-            else:
-                lines.append((prefix + e["name"],
-                              "播放$dyn:%s:%s:0" % (e["fname"], code)))
+            lines.append((prefix + e["label"],
+                          "播放$dyn:%s:%s:%s" % (e["fname"], code,
+                                                 e["cand_key"])))
         return lines
     def _play_dynamic(self, fname, code, idx=0, ep_idx=None):
         known = {"missav.py": self._play_missav, "Jable.py": self._play_jable, "18av.py": self._play_av18}
