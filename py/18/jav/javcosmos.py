@@ -98,19 +98,23 @@ class Spider(BaseSpider):
             missing.append("__Host-site-browse")
         return names, missing
 
-    def _headers(self, referer=""):
+    def _headers(self, referer="", use_ext_cookie=True):
         h = {"User-Agent": UA,
              "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
              "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
              "Referer": referer or (HOST + "/zh-CN")}
-        if self.cookie:
+        # Explicit Cookie may override Yingxia per-site cookie injection in
+        # host net.req. Host-first requests omit it so per-site cookies apply;
+        # ext cookie is tried as a second pass when present.
+        if self.cookie and use_ext_cookie:
             h["Cookie"] = self.cookie
         return h
 
-    def _fetch(self, url, referer="", method="GET", body=None):
+    def _fetch(self, url, referer="", method="GET", body=None,
+               use_ext_cookie=False):
         if url.startswith("/"):
             url = HOST + url
-        headers = self._headers(referer)
+        headers = self._headers(referer, use_ext_cookie=use_ext_cookie)
         net = getattr(self, "net", None)
         if net is not None:
             try:
@@ -305,6 +309,12 @@ class Spider(BaseSpider):
             return {"list": [], "msg": "javcosmos 未找到该番号"}
         url = HOST + "/work/" + wid + ("#ltx" if is_ltx_hint else "")
         res = self._fetch("/work/" + wid, referer=HOST + "/zh-CN")
+        if self.cookie and (_is_gated(res["text"]) or
+                            not re.search(r"\.(?:m3u8|mp4)\b|/api/[^\"' ]*(?:play|stream|playback)", res["text"], re.I)):
+            res2 = self._fetch("/work/" + wid, referer=HOST + "/zh-CN",
+                               use_ext_cookie=True)
+            if res2["text"] and not _is_gated(res2["text"]):
+                res = res2
         text = res["text"]
         if _is_gated(text):
             vod = {"vod_id": raw, "vod_name": "javcosmos 作品 " + wid,
@@ -416,10 +426,7 @@ class Spider(BaseSpider):
         real = [e for e in episodes if e[0] < 90]
         if not real:
             if is_ltx or has_resource:
-                label = ("LTX·需登录播放" if is_ltx else "需登录播放")
-                if self.cookie:
-                    label = ("LTX·登录后仍未返回播放地址" if is_ltx
-                             else "登录后仍未返回播放地址")
+                label = ("LTX·取流播放" if is_ltx else "取流播放")
                 episodes = [(50, label,
                              "login:%s:%s" % (wid, "ltx" if is_ltx else "std"))] \
                     + [e for e in episodes if e[0] >= 90]
@@ -522,7 +529,7 @@ class Spider(BaseSpider):
                         "msg": "javcosmos 浏览验证未通过：请在映匣完成验证或换节点后重试"}
             if res["code"] in (401, 403):
                 return {"parse": 0,
-                        "msg": "javcosmos 串流需登录：请把自有账号 cookie 填入 secret Gist 的 ext {\"cookie\":\"...\"} 后重试"}
+                        "msg": "javcosmos 串流接口 HTTP %s：映匣按站 cookie/ext cookie 均未被站方认作登录，请确认 cookie 未过期" % res["code"]}
             media = ""
             try:
                 media = self._find_media_in_json(json.loads(res["text"]))
@@ -537,22 +544,62 @@ class Spider(BaseSpider):
                     "msg": "javcosmos 播放接口未返回地址 (HTTP %s)，未做兜底"
                            % (res["code"] or "?")}
         if raw.startswith("login:"):
-            if self.cookie:
-                names, missing = self._cookie_diag()
-                stage = "cookie名:" + ",".join(names)
-                if missing:
-                    stage += "；缺:" + ",".join(missing) + "（请把站内全部 cookie 填入 ext，auth-token 可能有 .0/.1 分片）"
-                try:
-                    ent = self._fetch("/api/membership/entitlement",
-                                      referer=HOST + "/")
-                    stage += "；entitlement HTTP %s %s" % (
-                        ent["code"] or "?", ent["text"][:160])
-                except Exception as e:
-                    stage += "；entitlement 检查失败 %s" % e
-                return {"parse": 0,
-                        "msg": "已带自有 cookie 请求详情，站方仍未返回串流地址。" + stage}
+            # No ext-presence gate: Yingxia per-site cookies are injected by
+            # host net.req (cookie:True) and are invisible to this script.
+            # Always re-request detail host-first, then ext-cookie pass.
+            parts = raw.split(":")
+            wid = parts[1] if len(parts) > 1 else ""
+            stages = []
+            for mode, use_ext in (("映匣按站cookie", False),
+                                  ("ext cookie", True)):
+                if use_ext and not self.cookie:
+                    continue
+                res = self._fetch("/work/" + wid, referer=HOST + "/zh-CN",
+                                  use_ext_cookie=use_ext)
+                stages.append("%s详情HTTP %s" % (mode, res["code"] or "?"))
+                if _is_gated(res["text"]):
+                    stages.append(mode + "命中浏览验证")
+                    continue
+                text = res["text"].replace("\\u0026", "&")
+                media_m = re.search(
+                    r'https?://[^"\'\s<>\\]+\.(?:m3u8|mp4)(?:\?[^"\'\s<>\\]*)?',
+                    text, re.I)
+                if media_m and not any(k in media_m.group(0).lower()
+                                       for k in ("trailer", "preview", "sample")):
+                    return {"parse": 0, "url": html_mod.unescape(media_m.group(0)),
+                            "header": self._play_headers(media_m.group(0))}
+                api_m = re.search(
+                    r'["\'](/api/[A-Za-z0-9/_.-]*(?:play|stream|video|playback)[A-Za-z0-9/_.-?=&%]*)["\']',
+                    text, re.I)
+                if api_m:
+                    api_res = self._fetch(html_mod.unescape(api_m.group(1)),
+                                          referer=HOST + "/work/" + wid,
+                                          use_ext_cookie=use_ext)
+                    stages.append("%s串流接口HTTP %s" % (mode, api_res["code"] or "?"))
+                    media = ""
+                    try:
+                        media = self._find_media_in_json(json.loads(api_res["text"]))
+                    except Exception:
+                        mm = re.search(r'https?://[^"\'\s<>]+\.(?:m3u8|mp4)(?:\?[^"\'\s<>]*)?',
+                                       api_res["text"], re.I)
+                        media = mm.group(0) if mm else ""
+                    if media:
+                        return {"parse": 0, "url": media,
+                                "header": self._play_headers(media)}
+            names, missing = self._cookie_diag()
+            stage = "；".join(stages)
+            stage += "；ext cookie名:" + (",".join(names) if names else "无(走映匣按站cookie)")
+            if names and missing:
+                stage += "；ext缺:" + ",".join(missing)
+            try:
+                ent = self._fetch("/api/membership/entitlement",
+                                  referer=HOST + "/")
+                stage += "；entitlement(按站cookie) HTTP %s %s" % (
+                    ent["code"] or "?", ent["text"][:160])
+            except Exception as e:
+                stage += "；entitlement检查失败 %s" % e
             return {"parse": 0,
-                    "msg": "javcosmos 匿名不能串流（条款：登录后播放，LTX 免费无限、新 LTX 会员抢先7天）。请把自有账号 cookie 填入 secret Gist 的 ext {\"cookie\":\"...\"} 后重试"}
+                    "msg": "已通过宿主请求详情取流（映匣按站 cookie 由宿主注入），站方仍未返回串流地址。" + stage}
         if raw.startswith("gate:"):
             return {"parse": 0,
                     "msg": "javcosmos 浏览验证未通过：请在映匣完成 Turnstile 验证或换节点后重试"}
