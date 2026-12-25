@@ -10,6 +10,7 @@
 # - 部分网络/IP 会先命中站方 Turnstile 浏览验证 (/_browse/verify): 走宿主 net.req
 #   (cookie jar + CF solver) 完成验证后重试; 助手侧数据中心 IP 下除首页外多被拦,
 #   设备结果为准。相关推荐卡片不做剧集, 避免播错片。
+import base64
 import html as html_mod
 import json
 import re
@@ -98,6 +99,32 @@ class Spider(BaseSpider):
             missing.append("__Host-site-browse")
         return names, missing
 
+    def _bearer(self):
+        # Supabase auth-token cookie: base64-<base64url JSON session>
+        # (possibly .0/.1 chunks). Extract access_token for Authorization.
+        parts = {}
+        for c in self.cookie.split(";"):
+            if "=" in c:
+                k, v = c.split("=", 1)
+                parts[k.strip()] = v.strip()
+        vals = [parts[k] for k in sorted(parts) if "auth-token" in k]
+        if not vals:
+            return ""
+        raw = "".join(vals)
+        if raw.startswith("base64-"):
+            raw = raw[7:]
+        try:
+            raw += "=" * (-len(raw) % 4)
+            sess = json.loads(base64.urlsafe_b64decode(raw))
+            return str(sess.get("access_token") or "")
+        except Exception:
+            return ""
+
+    def _gate(self):
+        # Evidenced site-gate flow: POST /_browse/gate x-site-gate:1 -> 204
+        return self._fetch("/_browse/gate", method="POST",
+                           extra_headers={"x-site-gate": "1"})
+
     def _headers(self, referer="", use_ext_cookie=True):
         h = {"User-Agent": UA,
              "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
@@ -111,10 +138,12 @@ class Spider(BaseSpider):
         return h
 
     def _fetch(self, url, referer="", method="GET", body=None,
-               use_ext_cookie=False):
+               use_ext_cookie=False, extra_headers=None):
         if url.startswith("/"):
             url = HOST + url
         headers = self._headers(referer, use_ext_cookie=use_ext_cookie)
+        if extra_headers:
+            headers.update(extra_headers)
         net = getattr(self, "net", None)
         if net is not None:
             try:
@@ -550,17 +579,35 @@ class Spider(BaseSpider):
             parts = raw.split(":")
             wid = parts[1] if len(parts) > 1 else ""
             stages = []
-            for mode, use_ext in (("映匣按站cookie", False),
-                                  ("ext cookie", True)):
+            passes = [("映匣按站cookie", False, None)]
+            if self.cookie:
+                passes.append(("ext cookie", True, None))
+                bearer = self._bearer()
+                if bearer:
+                    passes.append(("ext+Bearer", True,
+                                   {"Authorization": "Bearer " + bearer}))
+            for mode, use_ext, extra in passes:
                 if use_ext and not self.cookie:
                     continue
                 res = self._fetch("/work/" + wid, referer=HOST + "/zh-CN",
-                                  use_ext_cookie=use_ext)
+                                  use_ext_cookie=use_ext,
+                                  extra_headers=extra)
+                if _is_gated(res["text"]):
+                    gate = self._gate()
+                    stages.append("gate HTTP %s" % (gate["code"] or "?"))
+                    if gate["code"] == 204:
+                        res = self._fetch("/work/" + wid,
+                                          referer=HOST + "/zh-CN",
+                                          use_ext_cookie=use_ext,
+                                          extra_headers=extra)
                 stages.append("%s详情HTTP %s" % (mode, res["code"] or "?"))
                 if _is_gated(res["text"]):
                     stages.append(mode + "命中浏览验证")
                     continue
-                text = res["text"].replace("\\u0026", "&")
+                text = res["text"].replace("\\u0026", "&").replace("\\u002f", "/").replace("\\u002F", "/").replace("\\\\/", "/")
+                marks = [m for m in ("登录后播放", "会员抢先", "开通会员", "playbackEntry", "video_line", "<video", "m3u8") if m in text]
+                if marks:
+                    stages.append(mode + "详情标记:" + ",".join(marks))
                 media_m = re.search(
                     r'https?://[^"\'\s<>\\]+\.(?:m3u8|mp4)(?:\?[^"\'\s<>\\]*)?',
                     text, re.I)
