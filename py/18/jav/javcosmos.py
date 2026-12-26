@@ -690,6 +690,7 @@ class Spider(_BaseSpider):
             pm2 = re.search(r"([\d,]+)\s*次播放", inner)
             plays = int(pm2.group(1).replace(",", "")) if pm2 else 0
             ready = ("is-ready" in inner) or ("有资源" in inner)
+            ltx = bool(re.search(r"playbackEntry[^<]{0,80}ltx|\bLTX\b", inner, re.I))
             sub = (("has"+"-chinese-subtitles") in inner) or ("中文字幕" in inner)
             if self._member_early(date, inner, is_ltx=is_ltx):
                 self._last_hidden = getattr(self, "_last_hidden", 0) + 1
@@ -703,7 +704,7 @@ class Spider(_BaseSpider):
                     "who": who,
                     "pic": pic,
                     "date": date,
-                    "ready": ready,
+                    "ready": ready, "ltx": ltx,
                     "sub": sub, "plays": plays,
                 }
             )
@@ -721,6 +722,8 @@ class Spider(_BaseSpider):
         elif who:
             name = "%s %s" % (code, who)
         tags = []
+        if it.get("ltx"):
+            tags.append("LTX")
         if it.get("sub"):
             tags.append("中字")
         if it.get("date"):
@@ -985,7 +988,8 @@ class Spider(_BaseSpider):
                 if pg > MAX_GUEST_PAGE:
                     return self._result([], MAX_GUEST_PAGE, MAX_GUEST_PAGE, limit=24)
                 return self._result([], max(1, pg - 1), max(1, pg - 1), limit=24)
-            items = [x for x in self._parse_cards(page) if x.get("ready")]
+            cards = self._parse_cards(page)
+            items = [x for x in cards if x.get("ready")] or cards
             pagecount = self._pagecount(page, pg)
             r=self._result(items, pg, pagecount, limit=24)
             if pg==1:
@@ -1139,6 +1143,8 @@ class Spider(_BaseSpider):
             if early:
                 lines.append("会员抢先: 新 LTX 7 天内仅会员可播，免费账号到期后可播")
             remarks = d.get("duration") or ""
+            if re.search(r"playbackEntry[^<]{0,80}ltx", page or "", re.I):
+                remarks = ("LTX · " + remarks) if remarks else "LTX"
             if early:
                 remarks = ("会员抢先 · " + remarks) if remarks else "会员抢先"
             if "中文字幕" in page:

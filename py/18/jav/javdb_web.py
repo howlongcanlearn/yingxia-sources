@@ -2419,11 +2419,13 @@ class Spider(_BaseSpider):
                         and name.lower() not in self._HIDDEN_SOURCES:
                     sources.append((name[:-3], name))
         if not sources and self._github_dir.endswith("py/18/jav"):
-            names = ("123AV18.py", "18av.py", "7mmtv.py", "AV0118.py",
-                     "AV星球18.py", "AdultAV18.py", "FCJAV.py", "Jable.py",
-                     "JavDay.py", "Javmenu.py", "Javtiful.py", "ThisAV18.py",
-                     "getav.py", "javfuz.py", "javmost.py", "javrate.py",
-                     "javyw.py", "missav.py", "sextb.py", "supjav.py",
+            names = ("123AV18.py", "18av.py", "51chigua.py", "7mmtv.py",
+                     "91porna.py", "AV0118.py", "AV星球18.py",
+                     "AdultAV18.py", "FCJAV.py", "Jable.py", "JavDay.py",
+                     "Javmenu.py", "Javtiful.py", "ThisAV18.py",
+                     "avtoday.py", "getav.py", "insav.py", "javcosmos.py",
+                     "javfuz.py", "javmost.py", "javrate.py", "javyw.py",
+                     "manko.py", "missav.py", "sextb.py", "supjav.py",
                      "tbjav.py", "topjav.py")
             return sorted(((n[:-3], n) for n in names
                            if n.lower() not in self._HIDDEN_SOURCES),
@@ -2562,7 +2564,11 @@ class Spider(_BaseSpider):
             return vod_cache[key]
         spider = self._load_spider(fname)
         search = spider.searchContent(code, False, "1") or {}
-        items = list(search.get("list") or [])
+        # 子源搜索首屏可能带排序/分类文件夹 (javcosmos search@番号~date,
+        # vod_tag=folder): vod_id 含番号会被误选为目标片, 详情必空。
+        items = [it for it in list(search.get("list") or [])
+                 if str(it.get("vod_tag") or "") != "folder"
+                 and not str(it.get("vod_id") or "").startswith("search@")]
 
         def item_rank(it):
             name = " ".join(str(it.get(k) or "") for k in
@@ -2735,8 +2741,8 @@ class Spider(_BaseSpider):
     # (LTX) > topjav (破解量大)。
     # GetAV 单 flag 集内含 uc-ltx_* 集 (SNOS-334 实证), 也是 LTX 强源,
     # 排 sextb 前 (API 快); 123AV 有 uncensored-leaked 版, 排强源末。
-    _STRONG_SOURCES = ("javfuz.py", "javyw.py", "getav.py", "sextb.py",
-                       "tbjav.py", "topjav.py", "123av18.py")
+    _STRONG_SOURCES = ("javfuz.py", "javyw.py", "getav.py", "javcosmos.py",
+                       "sextb.py", "tbjav.py", "topjav.py", "123av18.py")
     # ji 2026-12-25: MissAV/GetAV/SupJav/Jable 放最前面 (展开调度
     # 也最先跑, 免得冷缓存预算里被慢源饿死), 其内 LTX 优先、再
     # 画质; 其余源仍 LTX > 破解 > 普通。_PREFERRED 保留作别名。
