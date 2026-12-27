@@ -324,23 +324,47 @@ class Spider(BaseSpider):
         except Exception:
             return ''
 
-    def _page(self, url, retries=2):
-        # 映匣自带 Cloudflare 过盾: 走宿主 net (cookie jar + CF solver)
-        # 旧版单次 55s 静默空: CF 盾弹窗卡住/超时整页空。改 25s
-        # 重试一次 (第二次 cf_clearance 多半已下发), 再试镜像域名,
-        # 镜像页内链接域名归一回 supjav.com 供卡片正则解析。
-        urls = [url, url]
-        for m in ('supjav.net', 'supjav.org'):
-            if 'supjav.com' in url:
-                urls.append(url.replace('supjav.com', m))
-        for u in urls:
+    _cf_blocked = False
+    _cf_code = 0
+
+    def _cf_item(self):
+        return {'vod_id': 'search@cf-blocked', 'vod_name': '⚠ Cloudflare 验证未通过（换节点后重试，站名与 challenges.cloudflare.com 走同一节点）',
+                'vod_pic': '', 'vod_remarks': '点此无内容，换节点后重新进入',
+                'vod_tag': 'folder', 'vod_play_from': '', 'vod_play_url': ''}
+
+    def _page(self, url, retries=2, quick=False):
+        # 映匣宿主 net.req (cookie:True, cookie jar + CF solver)。
+        # 预算: 主域 18s + solver 后重试 18s + 镜像 supjav.net/.org
+        # 各 7s, 单页最坏 50s; quick (搜索/展开) 主域 12s+8s 不试
+        # 镜像, 最坏 20s。全失败置 _cf_blocked 供上层可见报错,
+        # 不再静默空。镜像页链接域名归一回 supjav.com 供解析。
+        if quick:
+            attempts = [(url, 12000), (url, 8000)]
+        else:
+            attempts = [(url, 18000), (url, 18000)]
+            for m in ('supjav.net', 'supjav.org'):
+                if 'supjav.com' in url:
+                    attempts.append((url.replace('supjav.com', m), 7000))
+        self._cf_blocked = False
+        self._cf_code = 0
+        for u, tmo in attempts:
             try:
-                r = self.net.req(u, {"headers": {"User-Agent": UA}, "cookie": True, "timeout": 25000})
+                r = self.net.req(u, {"headers": {"User-Agent": UA},
+                                     "cookie": True, "timeout": tmo})
                 html = r.get("content") or ""
+                if isinstance(html, (bytes, bytearray)):
+                    html = html.decode('utf-8', 'ignore')
+                code = r.get("code") or 0
                 if html and 'Just a moment' not in html and len(html) > 3000:
+                    self._cf_blocked = False
                     return html.replace('supjav.net', 'supjav.com').replace('supjav.org', 'supjav.com')
+                if code in (403, 503) or 'Just a moment' in html or 'cf-chl' in html:
+                    self._cf_blocked = True
+                    self._cf_code = code
             except Exception:
                 continue
+        if not self._cf_blocked:
+            self._cf_blocked = True   # 全空也按取页失败可见报错
         return ''
 
     def _stream(self, url, referer='', timeout=90):
@@ -348,7 +372,7 @@ class Spider(BaseSpider):
             h = {"User-Agent": UA}
             if referer:
                 h["Referer"] = referer
-            r = self.net.req(url, {"headers": h, "cookie": True, "timeout": 55000})
+            r = self.net.req(url, {"headers": h, "cookie": True, "timeout": 30000})
             return r.get("content") or ""
         except Exception:
             return ''
@@ -487,10 +511,8 @@ class Spider(BaseSpider):
         html = self._page(BASE + path)
         if self._cards(html):
             return html
-        for _ in range(2):          # CF 间歇拦截: zh 再试两轮
-            html = self._page(BASE + path, retries=2)
-            if self._cards(html):
-                return html
+        if getattr(self, '_cf_blocked', False):
+            return html   # 已确认 CF 拦: 不再叠重试/英文站耗预算
         en = self._page(HOST + path)
         return en if self._cards(en) else html
 
@@ -507,11 +529,13 @@ class Spider(BaseSpider):
         直接返回, 永不试英文站。现: zh 一次 -> 精确命中即用;
         无精确命中立即试英文站一次; 都无精确命中用有卡片的
         (zh 优先, 标题中文); 两边都空才 zh 再试一轮 (CF 间歇)。"""
-        zh = self._page(BASE + path)
+        zh = self._page(BASE + path, quick=True)
         zh_cards = self._cards(zh, translate=False)
         if any(self._has_code(it['vod_name'], key) for it in zh_cards):
             return zh
-        en = self._page(HOST + path)
+        if getattr(self, '_cf_blocked', False) and not zh_cards:
+            return zh   # CF 拦时英文站同盾, 不叠加超时
+        en = self._page(HOST + path, quick=True)
         en_cards = self._cards(en, translate=False)
         if any(self._has_code(it['vod_name'], key) for it in en_cards):
             return en
@@ -519,7 +543,7 @@ class Spider(BaseSpider):
             return zh
         if en_cards:
             return en
-        zh = self._page(BASE + path)
+        zh = self._page(BASE + path, quick=True)
         return zh if self._cards(zh, translate=False) else en
 
     # ---------------- 标题机翻兜底 (同 sextb 版: 批量/时限/熔断) ----------------
@@ -629,7 +653,10 @@ class Spider(BaseSpider):
         return {'class': classes, 'filters': filters}
 
     def homeVideoContent(self):
-        return {'list': self._cards(self._list_html('/'))}
+        items = self._cards(self._list_html('/'))
+        if not items and getattr(self, '_cf_blocked', False):
+            items = [self._cf_item()]
+        return {'list': items}
 
     def categoryContent(self, tid, pg, filter, extend):
         page = max(1, int(pg or 1))
@@ -651,6 +678,8 @@ class Spider(BaseSpider):
 
         html = self._list_html(path)
         items = self._cards(html)
+        if not items and getattr(self, '_cf_blocked', False):
+            items = [self._cf_item()]
         return {
             'page': page,
             'pagecount': self._pagecount(html, page),
@@ -674,6 +703,8 @@ class Spider(BaseSpider):
             ltx = 'ltx' in it['vod_name'].lower()
             return (0 if exact and ltx else 1 if exact else 2)
         items = sorted(items, key=rank)  # 稳定排序, 同级保持站方原序
+        if not items and getattr(self, '_cf_blocked', False):
+            items = [self._cf_item()]   # folder 标记, JavDB 展开会跳过
         return {
             'page': page,
             'pagecount': self._pagecount(html, page),
@@ -687,7 +718,7 @@ class Spider(BaseSpider):
         vid = re.sub(r'\D', '', vid.split('/')[-1].replace('.html', '')) or vid
         durl = BASE + '/' + vid + '.html'
         html = self._page(durl)
-        if 'data-link="' not in html:     # zh 详情异常时回落英文详情 (同 id 同线路)
+        if 'data-link="' not in html and not getattr(self, '_cf_blocked', False):
             en = self._page(HOST + '/' + vid + '.html')
             if 'data-link="' in en:
                 html = en
@@ -750,6 +781,9 @@ class Spider(BaseSpider):
         if tags:
             content += '\n标签: ' + ', '.join(tags[:10])
 
+        if not froms and getattr(self, '_cf_blocked', False):
+            views = '⚠ Cloudflare 验证未通过（换节点后重试，站名与 challenges.cloudflare.com 走同一节点）'
+            content = (content + '\n' + views)[:600]
         vod = {
             'vod_id': vid,
             'vod_name': title or ('SupJav ' + vid),
@@ -758,7 +792,7 @@ class Spider(BaseSpider):
             'vod_remarks': views,
             'vod_content': content[:600],
             'vod_play_from': '$$$'.join(froms) if froms else 'SupJav',
-            'vod_play_url': '$$$'.join(urls) if urls else ('正片$%s|' % vid),
+            'vod_play_url': '$$$'.join(urls) if urls else ('⚠CF验证未通过$%s|' % vid),
         }
         return {'list': [vod]}
 

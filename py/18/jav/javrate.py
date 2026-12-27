@@ -460,14 +460,56 @@ class Spider(Spider):
         except Exception:
             pass
 
+    _cf_blocked = False
+
+    def _cf_item(self):
+        return {"vod_id": "search@cf-blocked",
+                "vod_name": '⚠ Cloudflare 验证未通过（换节点后重试，站名与 challenges.cloudflare.com 走同一节点）',
+                "vod_pic": "", "vod_remarks": "点此无内容，换节点后重新进入",
+                "vod_tag": "folder", "vod_play_from": "", "vod_play_url": ""}
+
     def _is_blocked(self, txt):
         if not txt:
             return False
+        if "Your request was blocked" in txt:
+            return True
+        # 真实页面内嵌 Turnstile 脚本含 challenges.cloudflare.com,
+        # 大页面不能当挑战页误杀 (sextb 实测同理)
+        if len(txt) > 30000:
+            return False
         return ("Just a moment" in txt or "cf-chl" in txt
-                or "challenges.cloudflare.com" in txt
                 or "Enable JavaScript and cookies" in txt
-                or "Attention Required" in txt
-                or "Your request was blocked" in txt)
+                or "Attention Required" in txt)
+
+    def _host_req(self, url, headers=None, timeout_ms=15000,
+                  with_cookie=False):
+        """映匣宿主 net.req (cookie:True, cookie jar + CF solver),
+        正文在 content。默认不发显式 Cookie 头, 免盖掉映匣按站
+        cookie 注入; with_cookie 时带 ext cookie 再试。
+        返回 (text, blocked)。"""
+        try:
+            net = getattr(self, "net", None)
+            if net is None:
+                return "", False
+            hdr = dict(headers or {})
+            if not with_cookie:
+                hdr.pop("Cookie", None)
+            r = net.req(url, {"headers": hdr, "cookie": True,
+                              "timeout": int(timeout_ms)})
+            if isinstance(r, dict):
+                t = r.get("content") or r.get("text") or ""
+                code = r.get("code") or 0
+            else:
+                t = getattr(r, "content", "") or getattr(r, "text", "") or ""
+                code = getattr(r, "code", 0) or 0
+            if isinstance(t, (bytes, bytearray)):
+                t = self._decode_bytes(t)
+            if not isinstance(t, str):
+                t = ""
+            blocked = code in (403, 503) or self._is_blocked(t)
+            return ("" if blocked else t), blocked
+        except Exception:
+            return "", False
 
     # ---------- 编码自适应解码 (演员名乱码修复) ----------
     # 旧取数全硬编码 utf-8 ignore: 页面若是 Big5/GBK (繁体站
@@ -795,7 +837,8 @@ class Spider(Spider):
             self._log({"action": "URLLIB_FAIL", "url": url[:100], "err": str(e2)[:80]})
             return "", "", ""
 
-    def _fetch_result(self, url, headers=None, timeout=12, retries=3):
+    def _fetch_result(self, url, headers=None, timeout=12, retries=3,
+                      quick=False):
         """取数并区分「被 CF 拦」与普通失败。先基类 self.fetch,
         空/挑战页再 urllib 兜底。返回 (text, blocked, set_cookie),
         set_cookie 为响应 Set-Cookie 合并串 (拿不到为 '')。"""
@@ -805,6 +848,30 @@ class Spider(Spider):
             hdr["Cookie"] = self._cookie
         txt = ""
         blocked = False
+        # 宿主优先: CF solver + 按站 cookie; 被拦后 solver 已下发
+        # cf_clearance, 同 URL 重试一次; 有 ext cookie 再带上试。
+        # 单链最坏约 15+15(+10) + fetch/urllib 各 10s, 不叠 retries。
+        self._cf_blocked = False
+        _plan = ((0, False, 7000), (1, False, 7000)) if quick else \
+            ((0, False, 15000), (1, False, 15000), (2, True, 10000))
+        for _attempt, _wc, _tmo in _plan:
+            if _wc and not getattr(self, "_cookie", ""):
+                break
+            _t, _b = self._host_req(url, hdr, timeout_ms=_tmo,
+                                    with_cookie=_wc)
+            if _t and not self._is_blocked(_t):
+                if self._looks_garbled(_t):
+                    _rep = self._repair_mojibake(_t)
+                    if _rep != _t and not self._looks_garbled(_rep):
+                        _t = _rep
+                return _t, False, ""
+            blocked = blocked or _b
+            if not _b and _attempt == 0:
+                break   # 宿主无响应 (非 CF): 不空等重试, 走旧链
+        timeout = min(timeout, 10)
+        if quick:
+            self._cf_blocked = bool(blocked)
+            return "", blocked, ""
         cookie = ""
         garbled_fallback = ""
         try:
@@ -850,7 +917,7 @@ class Spider(Spider):
         u_cookie = ""
         try:
             u, _final, u_cookie = self._fetch_urllib(
-                url, hdr, timeout=timeout, retries=1 if blocked else retries)
+                url, hdr, timeout=timeout, retries=1)
         except Exception:
             u = ""
         if u and not self._is_blocked(u):
@@ -863,6 +930,7 @@ class Spider(Spider):
                        else "mobile")
             self._log({"action": "CF_BLOCKED", "url": url[:100],
                        "profile": profile})
+        self._cf_blocked = bool(blocked)
         if garbled_fallback and not blocked \
                 and not self._is_blocked(garbled_fallback):
             # urllib 也没拿到原始字节: 乱码原文总比空列表强
@@ -881,7 +949,7 @@ class Spider(Spider):
             return "", ""
         headers = self._browser_headers(ua=DESKTOP_UA, custom_ua=False)
         txt, blocked, cookie = self._fetch_result(
-            url, headers=headers, timeout=timeout, retries=1)
+            url, headers=headers, timeout=timeout, retries=1, quick=True)
         if blocked:
             self._log({"action": "CF_BLOCKED_DESKTOP", "url": url[:100]})
         return txt or "", cookie
@@ -914,7 +982,8 @@ class Spider(Spider):
                 if alt == url:
                     continue
                 txt, blocked, cookie = self._fetch_result(
-                    alt, headers=headers, timeout=timeout, retries=retries)
+                    alt, headers=headers, timeout=timeout, retries=1,
+                    quick=True)   # 镜像只走宿主快速链, 防叠加超时
                 blocked_any = blocked_any or blocked
                 if txt:
                     self.host = host
@@ -1696,6 +1765,8 @@ class Spider(Spider):
         if not name or not durl:
             return {"list": []}
         play_from, play_url = self._build_play_tree(durl, "")
+        if getattr(self, "_cf_blocked", False):
+            remarks0 = '⚠ Cloudflare 验证未通过（换节点后重试，站名与 challenges.cloudflare.com 走同一节点）'
         return {"list": [{"vod_id": vid, "vod_name": name, "vod_pic": self.fixUrl(pic0),
                           "vod_remarks": remarks0 or "", "vod_year": "",
                           "vod_play_from": play_from, "vod_play_url": play_url}]}
@@ -1786,9 +1857,12 @@ class Spider(Spider):
                 return {"list": items[:60]}
             # 首页为空走最新A片兜底
             cat = self.categoryContent("new", "1", True, {})
-            return {"list": cat.get("list", [])}
+            items = cat.get("list", [])
+            if not items and getattr(self, "_cf_blocked", False):
+                items = [self._cf_item()]
+            return {"list": items}
         except Exception:
-            return {"list": []}
+            return {"list": [self._cf_item()]}
 
     def _actor_works(self, packed, pg):
         """演员作品列表: 真实 href 原值优先, uuid 重拼形态作
@@ -1872,6 +1946,9 @@ class Spider(Spider):
                             break
             else:
                 items = self.parseList(html)
+            if not items and getattr(self, "_cf_blocked", False):
+                return {"list": [self._cf_item()], "page": pg,
+                        "pagecount": pg, "limit": per_page, "total": 1}
             pagecount = self._page_count_for(html, items, pg, per_page)
             return {"list": items, "page": pg, "pagecount": pagecount,
                     "limit": per_page, "total": pagecount * per_page}
@@ -1941,6 +2018,10 @@ class Spider(Spider):
                 return {"list": [], "page": pg, "pagecount": pg,
                         "limit": SEARCH_PER_PAGE, "total": 0}
             items = self.parseList(html)
+            if not items and getattr(self, "_cf_blocked", False):
+                return {"list": [self._cf_item()], "page": pg,
+                        "pagecount": pg, "limit": SEARCH_PER_PAGE,
+                        "total": 1}
             pagecount = self._page_count_for(html, items, pg, SEARCH_PER_PAGE)
             return {"list": items, "page": pg, "pagecount": pagecount,
                     "limit": SEARCH_PER_PAGE, "total": pagecount * SEARCH_PER_PAGE}

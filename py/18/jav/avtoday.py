@@ -7,7 +7,7 @@ import urllib.parse
 
 from lxml import etree
 
-TIMEOUT_MS = 55000
+TIMEOUT_MS = 18000
 PAGE_SIZE = 16
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -58,6 +58,7 @@ class Spider(BaseSpider):
         self.brandDirector = ""
         self._ua = DESKTOP_UA
         self.options = {}
+        self._cf_blocked = False
 
     def init(self, extend=""):
         if isinstance(extend, dict):
@@ -98,6 +99,11 @@ class Spider(BaseSpider):
             "Connection": "keep-alive",
         }
 
+    def _blocked_text(self, code, text):
+        t=text or ""
+        return code in (403,429,451,503) or "Just a moment" in t or "challenges.cloudflare.com" in t or "cf-challenge" in t or "Attention Required" in t
+    def _cf_placeholder(self):
+        return {"vod_id":"search@cf-blocked","vod_name":"⚠ Cloudflare 验证未通过（换节点后重试，avtoday.io 与 challenges.cloudflare.com 走同一节点）","vod_pic":"","vod_remarks":"CF未通过","vod_tag":"folder","style":{"type":"rect","ratio":1.78}}
     def _fetch(self, target_url, referer="", follow=True, timeout=None,
                attempts=2):
         if target_url.startswith("//"):
@@ -130,8 +136,15 @@ class Spider(BaseSpider):
             raw = resp.get("content", b"")
             if isinstance(raw, str):
                 raw = raw.encode("utf-8")
-            if code in (451, 403, 429) and attempt + 1 < attempts:
-                continue
+            raw_text = raw.decode('utf-8',errors='ignore') if isinstance(raw,(bytes,bytearray)) else str(raw)
+            if self._blocked_text(code, raw_text):
+                self._cf_blocked = True
+                if attempt + 1 < attempts:
+                    if '://avtoday.io' in target_url:
+                        target_url = target_url.replace('://avtoday.io','://www.avtoday.io',1)
+                    continue
+            elif 200 <= code < 300:
+                self._cf_blocked = False
             headers_out = resp.get("headers") or {}
             enc = ""
             if isinstance(headers_out, dict):
@@ -311,7 +324,11 @@ class Spider(BaseSpider):
             items = self._parse_cards(res.get("text", ""))
             if items:
                 return {"list": items}
-        return {"list": self._list_page("latest", 1)}
+        try:
+            items=self._list_page("latest",1)
+        except Exception:
+            items=[]
+        return {"list": items or ([self._cf_placeholder()] if self._cf_blocked else [])}
 
     def categoryContent(self, tid, pg, filter, extend):
         try:
@@ -321,7 +338,14 @@ class Spider(BaseSpider):
         if page < 1:
             page = 1
         tid = str(tid or "latest")
-        items, pagecount = self._list_page_full(tid, page)
+        try:
+            items, pagecount = self._list_page_full(tid, page)
+        except Exception:
+            if self._cf_blocked:
+                return {"list":[self._cf_placeholder()],"page":page,"pagecount":1,"limit":PAGE_SIZE,"total":1}
+            raise
+        if not items and self._cf_blocked:
+            return {"list":[self._cf_placeholder()],"page":page,"pagecount":1,"limit":PAGE_SIZE,"total":1}
         return self._page_result(items, page, pagecount)
 
     # 日文新字体/简体 -> 站内繁体, 本地过滤时归一 (如 瀬戸 -> 瀨戶)
@@ -382,7 +406,7 @@ class Spider(BaseSpider):
             url = (self.siteUrl + "/cht/actor/"
                    + urllib.parse.quote(name) + ".html")
             try:
-                res = self._fetch(url, timeout=20000, attempts=1)
+                res = self._fetch(url, timeout=12000, attempts=1)
             except Exception:
                 continue
             if not 200 <= res.get("code", 0) < 300:
@@ -475,7 +499,7 @@ class Spider(BaseSpider):
             url += "&page=" + str(page)
         try:
             res = self._fetch(url, referer=self.siteUrl + "/cht/index.html",
-                              timeout=15000, attempts=1)
+                              timeout=12000, attempts=1)
             if not self._is_challenge(res):
                 items = self._parse_cards(res.get("text", ""))
                 if items:
@@ -485,7 +509,10 @@ class Spider(BaseSpider):
         except Exception:
             pass
         # 5) 本地扫最新真分页; 无命中诚实回空, 不抛错崩源
-        return self._page_result(self._local_search(keyword, page), page)
+        items = self._local_search(keyword, page)
+        if not items and self._cf_blocked:
+            return {"list":[self._cf_placeholder()],"page":page,"pagecount":1,"limit":PAGE_SIZE,"total":1}
+        return self._page_result(items, page)
 
     def _brand_block(self):
         rule = ""
@@ -527,7 +554,7 @@ class Spider(BaseSpider):
         if status == -1:
             raise RuntimeError("详情请求失败：" + str(res.get("err") or "网络错误"))
         if not 200 <= status < 300:
-            raise RuntimeError("详情暂时不可用（HTTP %s）" % status)
+            raise RuntimeError(("Cloudflare 验证未通过（换节点重试）" if self._cf_blocked else "详情暂时不可用（HTTP %s）" % status))
         html_text = res.get("text", "")
         root = etree.HTML(html_text or "")
         if root is None:
@@ -617,7 +644,7 @@ class Spider(BaseSpider):
             return {
                 "parse": 0,
                 "url": "",
-                "msg": "播放解析暂时不可用（HTTP %s）" % status,
+                "msg": ("Cloudflare 验证未通过（换节点重试）" if self._cf_blocked else "播放解析暂时不可用（HTTP %s）" % status),
             }
         html_text = res.get("text", "")
         # 直链签名绑定取链时的 UA (ua=md5(UA)[:16]), 换 UA 即 403:

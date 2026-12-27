@@ -372,7 +372,15 @@ class Spider(Spider):
             self._log({"action": "URLLIB_FAIL", "url": url[:100], "err": str(e2)[:80]})
             return "", ""
 
-    def _host_req(self, url, headers=None, data=None):
+    _cf_blocked = False
+
+    def _cf_item(self):
+        return {"vod_id": "search@cf-blocked",
+                "vod_name": '⚠ Cloudflare 验证未通过（换节点后重试，站名与 challenges.cloudflare.com 走同一节点）',
+                "vod_pic": "", "vod_remarks": "点此无内容，换节点后重新进入",
+                "vod_tag": "folder", "vod_play_from": "", "vod_play_url": ""}
+
+    def _host_req(self, url, headers=None, data=None, timeout_ms=15000):
         """走映匣宿主网络 (cookie jar + CF solver)。宿主 net.req 返回
         {'code','headers','content'} —— 正文在 content, 不是 text。
         成功返回正文 str, 宿主不可用/失败返回 ''。"""
@@ -381,7 +389,7 @@ class Spider(Spider):
             if net is None:
                 return ""
             opts = {"headers": dict(headers or {}), "cookie": True,
-                    "timeout": 20000}
+                    "timeout": int(timeout_ms)}
             if data is not None:
                 opts["method"] = "post"
                 opts["postType"] = "form"
@@ -397,9 +405,13 @@ class Spider(Spider):
         except Exception:
             return ""
 
-    def _fetch_text(self, url, headers=None, timeout=12, retries=3):
-        """唯一取数入口: 先走基类 self.fetch, 拿不到可用正文 (空串或
-        挑战页) 时再用 urllib 兜底。返回 str, 被拦/失败返回 ''。"""
+    def _fetch_text(self, url, headers=None, timeout=12, retries=3,
+                    host_only=False):
+        """唯一取数入口: 宿主 net.req cookie:True 先行, 被拦/空时
+        solver 后重试一次; 再 self.fetch / urllib 各一次兜底
+        (不再 retries 叠加)。单链最坏约 12+12+10+10=44s,
+        host_only (镜像) 只走宿主两次最坏 14s, 且只试一个镜像。
+        全失败置 _cf_blocked 供上层可见报错。"""
         hdr = dict(headers or self.headers)
         try:
             if getattr(self, "_cookie", "") and "Cookie" not in hdr:
@@ -407,9 +419,18 @@ class Spider(Spider):
         except Exception:
             pass
         txt = ""
-        t = self._host_req(url, hdr)
+        self._cf_blocked = False
+        t = self._host_req(url, hdr, timeout_ms=7000 if host_only else 12000)
         if t and not self._is_blocked(t):
             return t
+        # CF solver 首过后 cf_clearance 已下发, 同 URL 重试一次
+        t = self._host_req(url, hdr, timeout_ms=7000 if host_only else 12000)
+        if t and not self._is_blocked(t):
+            return t
+        if host_only:
+            self._cf_blocked = True
+            return ""
+        timeout = min(timeout, 10)
         try:
             r = self.fetch(url, headers=hdr, timeout=timeout)
             if r is None:
@@ -437,13 +458,13 @@ class Spider(Spider):
         if (not txt) or self._is_blocked(txt):
             u = ""
             try:
-                u, _final = self._fetch_urllib(url, hdr, timeout=timeout, retries=retries)
+                u, _final = self._fetch_urllib(url, hdr, timeout=timeout, retries=1)
             except Exception:
                 u = ""
             if u:
                 return "" if self._is_blocked(u) else u
-            if txt and self._is_blocked(txt):
-                self._log({"action": "CF_BLOCKED", "url": url[:100]})
+            self._cf_blocked = True
+            self._log({"action": "CF_BLOCKED", "url": url[:100]})
             return ""
         return txt or ""
 
@@ -461,10 +482,12 @@ class Spider(Spider):
                 alt = re.sub(r"https?://[^/]*sextb\.[a-z]+", host, url, count=1)
                 if alt == url:
                     continue
-                txt = self._fetch_text(alt, headers=headers, timeout=timeout, retries=retries)
+                txt = self._fetch_text(alt, headers=headers, timeout=timeout,
+                                       retries=1, host_only=True)
                 if txt:
                     self.host = host
                     return txt
+                break   # 只试一个镜像, 防四域名叠加超时超预算
         except Exception:
             pass
         return txt or ""
@@ -1048,6 +1071,8 @@ class Spider(Spider):
         if not name or not slug:
             return {"list": []}
         play_from, play_url = self._build_play_tree(slug, None)
+        if getattr(self, "_cf_blocked", False):
+            remarks0 = '⚠ Cloudflare 验证未通过（换节点后重试，站名与 challenges.cloudflare.com 走同一节点）'
         return {"list": [{"vod_id": vid, "vod_name": self._tr(name), "vod_pic": self.fixUrl(pic0),
                           "vod_remarks": remarks0 or "", "vod_year": "",
                           "vod_play_from": play_from, "vod_play_url": play_url}]}
@@ -1133,9 +1158,12 @@ class Spider(Spider):
             if len(items) >= 10:
                 return {"list": items}
             cat = self.categoryContent("censored", "1", True, {})
-            return {"list": cat.get("list", [])}
+            items = cat.get("list", [])
+            if not items and getattr(self, "_cf_blocked", False):
+                items = [self._cf_item()]
+            return {"list": items}
         except Exception:
-            return {"list": []}
+            return {"list": [self._cf_item()]}
 
     def categoryContent(self, tid, pg, filter, extend):
         try:
@@ -1148,11 +1176,14 @@ class Spider(Spider):
             url = self._build_list_url(path, pg, ext)
             html = self._get(url, timeout=15, retries=1)
             items = self.parseList(html)
+            if not items and getattr(self, "_cf_blocked", False):
+                return {"list": [self._cf_item()], "page": pg,
+                        "pagecount": pg, "limit": PER_PAGE, "total": 1}
             pagecount = self._page_count_for(html, items, pg)
             return {"list": items, "page": pg, "pagecount": pagecount,
                     "limit": PER_PAGE, "total": pagecount * PER_PAGE}
         except Exception:
-            return {"list": [], "page": pg, "pagecount": pg, "limit": PER_PAGE, "total": 0}
+            return {"list": [self._cf_item()], "page": pg, "pagecount": pg, "limit": PER_PAGE, "total": 1}
 
     def detailContent(self, ids):
         try:
@@ -1194,6 +1225,9 @@ class Spider(Spider):
         try:
             html = self._get(self._build_search_url(key, pg))
             items = self.parseList(html)
+            if not items and getattr(self, "_cf_blocked", False):
+                return {"list": [self._cf_item()], "page": pg,
+                        "pagecount": pg, "limit": PER_PAGE, "total": 1}
             pagecount = self._page_count_for(html, items, pg)
             return {"list": items, "page": pg, "pagecount": pagecount,
                     "limit": PER_PAGE, "total": pagecount * PER_PAGE}
