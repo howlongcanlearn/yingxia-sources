@@ -63,7 +63,7 @@
 # 详情新增「收藏同步」线: 想看/看过/收藏演员/系列/片商/导演/存入现有清单/新建
 # (系列/片商/导演端点无实证, 点选时抓实体页发现 collect 按钮才提交,
 # 已收藏 uncollect 不重复提交, 无按钮可见报错不猜路径)
-# 「映匣收藏」清单并存入, 写 ext cookie 账号, 结果 msg 弹窗, 表单
+# 「映匣收藏」清单并存入, 写登录账号 (按站 cookie 优先), 结果 msg 弹窗, 表单
 # 发现失败可见报错不假成功。
 # 2026-12-23 演员排序 (ji): 演员/系列/片商列表排序加作品数 (当前页
 # 本地, 名称带计数解析); 实体作品页 (演员/系列/片商/导演) 首屏带
@@ -91,6 +91,16 @@
 # 枚举已有清单合并, 同名新建集隐藏; 存入走弹窗/详情里发现的
 # save_video_to_list 地址 POST JSON, 无发现才回落旧表单, 都没有
 # 可见报错不猜端点。新建后也靠 /users/lists 重枚举找 id 再存入。
+# 2026-12-30 收藏同步 ext 门控 (ji 真机: cookie 已填映匣按站设置,
+# 点加入想看仍报 ext 里没有 cookie; 详情仍全是新建清单): 按站
+# cookie 由宿主 net.req cookie:True 注入, 脚本看不见, 不能拿 ext
+# 是否为空当登录判据。修: 同步/清单枚举/想看等账号页一律先宿主
+# 无显式 Cookie 头请求 (显式头会盖掉按站注入), 明确未登录/CF/失败
+# 且 ext 有 cookie 时才带 ext 重试; 清单枚举不再 ext 门控, 并带
+# verified 状态: 没验到登录态/清单页时不给新建集 (免得已有清单
+# 因枚举失败被误判不存在), 只给可见的清单未确认集; 验到且真没有
+# 才给新建。新建从没成功过时清单确实不存在, 修好后建一次, 下次
+# 详情应变存入已有。
 import base64
 import html as _html
 import json
@@ -203,6 +213,8 @@ class Spider(_BaseSpider):
         self._github_dir = str(config.get("github_dir") or
                                "howlongcanlearn/yingxia-sources/py/18/jav").strip().strip("/")
         self._cookie = str(config.get("cookie") or config.get("Cookie") or "").strip()
+        if "REPLACE_WITH" in self._cookie:
+            self._cookie = ""
         self._drive_ext = {k: str(config.get(k) or "").strip() for k in
                            ("quark_cookie", "pan115_cookie", "baidu_cookie", "uc_cookie")}
         self._play_sources_cache = None
@@ -229,31 +241,98 @@ class Spider(_BaseSpider):
     def destroy(self):
         return None
 
-    # ---------- 取数: 宿主 net.req 优先 (过盾+cookie jar), 回落 requests ----------
-    def _get_text(self, url, cookie=""):
-        headers = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9",
-                   "Referer": self._host + "/"}
-        ck = cookie or getattr(self, "_cookie", "")
+    # ---------- 取数: 宿主 net.req 优先 (过盾+按站 cookie 注入), ext 次之 ----------
+    def _ext_cookie(self):
+        ck = str(getattr(self, "_cookie", "") or "").strip()
+        return "" if "REPLACE_WITH" in ck else ck
+
+    @staticmethod
+    def _cf_blocked_text(text):
+        return bool(text) and ("Just a moment" in text or "cf-challenge" in text
+                               or "cf-turnstile" in text)
+
+    @staticmethod
+    def _login_wall_text(text):
+        h = text or ""
+        return bool(re.search(r"请先登录|請先登入|请先登入|請先登錄|"
+                              r"action=[\"'][^\"']*/(?:users/)?sign_in|"
+                              r"window\.location[^<]{0,80}/login", h))
+
+    @staticmethod
+    def _logged_in_text(text):
+        h = text or ""
+        return bool(re.search(r"modal-save-list|save_video_to_list|"
+                              r"/users/(?:lists|list_detail|want_to_watch|want_watch|watched|favorite_lists)|"
+                              r"sign_out|logout|登出|退出登录|退出登入", h))
+
+    def _host_req(self, url, options):
+        """宿主 net.req 一次; 回 (code, text) 或 None (无宿主/异常/非 dict)。
+        正文在 content, 不是 text。"""
+        net = getattr(self, "net", None)
+        if net is None:
+            return None
+        try:
+            r = net.req(url, options)
+        except Exception:
+            return None
+        if not isinstance(r, dict):
+            return None
+        text = r.get("content") or ""
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "ignore")
+        try:
+            code = int(r.get("code") or 0)
+        except (TypeError, ValueError):
+            code = 0
+        return code, text
+
+    def _get_text(self, url, cookie="", auth=False):
+        """先宿主 cookie:True 且不带显式 Cookie 头 (映匣按站 cookie
+        由宿主注入, 显式头会盖掉它); 宿主拿不到/被盾/明确登录墙,
+        或 auth 页没验到登录态且 ext 有 cookie 时, 才带 ext 重试;
+        最后 requests (只能带 ext, 按站 cookie 出不了宿主)。
+        cookie 参数是调用方给的他站 cookie, 原样优先带。"""
+        base = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9",
+                "Referer": self._host + "/"}
+        ext = self._ext_cookie()
+        attempts = []
+        if cookie:
+            attempts.append(cookie)
+        else:
+            attempts.append("")          # 宿主按站注入
+            if ext:
+                attempts.append(ext)     # ext 次之
+        host_text = ""
+        for i, ck in enumerate(attempts):
+            headers = dict(base)
+            if ck:
+                headers["Cookie"] = ck
+            got = self._host_req(url, {"headers": headers, "cookie": True,
+                                       "timeout": 55000})
+            if got is None:
+                break
+            _code, text = got
+            if text and not self._cf_blocked_text(text):
+                if i == 0 and not cookie and ext and (
+                        self._login_wall_text(text)
+                        or (auth and not self._logged_in_text(text))):
+                    host_text = text
+                    continue
+                return text, url
+            if text and not host_text:
+                host_text = text
+        headers = dict(base)
+        ck = cookie or ext
         if ck:
             headers["Cookie"] = ck
-        net = getattr(self, "net", None)
-        if net is not None:
-            try:
-                r = net.req(url, {"headers": headers, "cookie": True, "timeout": 55000})
-                if isinstance(r, dict):
-                    text = r.get("content") or ""
-                    if isinstance(text, bytes):
-                        text = text.decode("utf-8", "ignore")
-                    if text and "Just a moment" not in text and "cf-challenge" not in text:
-                        return text, url
-            except Exception:
-                pass
         try:
             import requests
             r = requests.get(url, headers=headers, timeout=20)
-            return r.text, r.url
+            if r.text and not self._cf_blocked_text(r.text):
+                return r.text, r.url
+            return (host_text or r.text or ""), (r.url or url)
         except Exception:
-            return "", url
+            return host_text, url
 
     # ---------- 列表解析 ----------
     def _parse_list(self, page_html):
@@ -382,11 +461,11 @@ class Spider(_BaseSpider):
         # /rankings/top 回 200 + JS 跳 /login; 热播被 302 到 /plans)。
         # 空列表时给可见原因, 不再静默空 (ji 不要兜底, 但要看得见)。
         html_text = page_html or ""
-        ck = getattr(self, "_cookie", "") or ""
-        if not ck or "REPLACE_WITH" in ck:
-            why = "ext 里没填 cookie (或是占位符), 这榜要登录才给看"
-        elif re.search(r"window\.location[^<]{0,80}/login|/login\b", html_text) and "/v/" not in html_text:
-            why = "站方跳登录页: cookie 已失效, 重新抓 cookie 填 ext"
+        if self._login_wall_text(html_text) or (
+                re.search(r"/login\b", html_text) and "/v/" not in html_text
+                and not self._logged_in_text(html_text)):
+            why = ("站方跳登录页: 登录态没验到, 检查映匣按站 Cookie "
+                   "(javdb.com) 是否过期, 或 ext cookie")
         elif "/plans" in html_text or re.search(r"pricing|升級.*VIP|升级.*VIP|VIP.*專享|VIP.*专享", html_text, re.I):
             why = "站方 VIP 墙: 当前账号非 VIP, 网页版不给这榜"
         elif not html_text:
@@ -398,7 +477,7 @@ class Spider(_BaseSpider):
                  "vod_pic": "", "vod_remarks": "不是源坏了, 是站方限制/登录态问题"}]
 
     def _list_page(self, url, page, cnsub="", rank_kind=""):
-        page_html, _ = self._get_text(url)
+        page_html, _ = self._get_text(url, auth="/users/" in url)
         items = self._parse_list(page_html)
         if rank_kind and not items:
             items = self._rank_notice(page_html, rank_kind)
@@ -611,11 +690,9 @@ class Spider(_BaseSpider):
             return val if val in allowed else default
         params = {}
         cnsub = ""
-        if tid in ("want", "watched", "lists", "favlists") and not getattr(self, "_cookie", ""):
-            return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
+        # 账号页不拿 ext 是否为空当门 (按站 cookie 脚本看不见):
+        # 直接请求, 宿主注入优先、ext 次之, 没登录站方会回登录墙。
         if tid.startswith("list@"):
-            if not getattr(self, "_cookie", ""):
-                return {"list": [], "page": page, "pagecount": page, "limit": 0, "total": 0}
             lid = tid.split("@", 1)[1]
             return self._list_page(self._host + "/users/list_detail?id=" + lid + "&page=" + str(page), page)
         # 文件夹点入: actor@/series@/maker@/tag@ 直接拼网页路径
@@ -732,15 +809,12 @@ class Spider(_BaseSpider):
             if vst:
                 params["vst"] = vst
         if tid in ("lists", "favlists"):
-            page_html, _ = self._get_text(self._host + path)
-            folders = []
-            seen = set()
-            for m in re.finditer(r'href="(?:/users/list_detail\?id=|/lists/)([A-Za-z0-9_-]+)"[^>]*>(.*?)</a>', page_html or "", re.S):
-                lid, name = m.group(1), _clean(m.group(2))
-                if lid in seen or not name:
-                    continue
-                seen.add(lid)
-                folders.append({"vod_id": "list@" + lid, "vod_name": name, "vod_pic": "", "vod_remarks": "清单", "vod_tag": "folder"})
+            page_html, _ = self._get_text(self._host + path, auth=True)
+            folders = [{"vod_id": "list@" + lid, "vod_name": name,
+                        "vod_pic": "", "vod_remarks": "清单",
+                        "vod_tag": "folder"}
+                       for lid, name, _c in
+                       self._parse_user_lists_page(page_html)]
             return {"list": folders, "page": page, "pagecount": 1, "limit": len(folders), "total": len(folders)}
         if "?" in path:
             path, _, query = path.partition("?")
@@ -914,7 +988,7 @@ class Spider(_BaseSpider):
             return self.categoryContent(vid, 1, False, {})
         if not re.fullmatch(r"[A-Za-z0-9]{1,32}", vid):
             return {"list": []}
-        page_html, _ = self._get_text(self._host + "/v/" + vid)
+        page_html, _ = self._get_text(self._host + "/v/" + vid, auth=True)
         if not page_html:
             return {"list": []}
         title_m = re.search(r'<h2 class="title[^"]*"[^>]*>(.*?)</h2>', page_html, re.S)
@@ -959,7 +1033,7 @@ class Spider(_BaseSpider):
                 tag_links.append((q, name))
         tags = [n for _, n in tag_links]
         # 存入清单弹窗里的现有清单 (id+名+是否已勾选), 收藏同步线用
-        user_lists = self._all_user_lists(page_html)
+        user_lists, lists_verified = self._all_user_lists_state(page_html)
         magnet_items = self._parse_magnets(page_html)
         magnets = len(magnet_items)
         magnet_login = (not magnet_items and "magnets-content" in page_html
@@ -1009,7 +1083,8 @@ class Spider(_BaseSpider):
         if magnet_items:
             content += "\n磁力网盘: 点选集后等约10秒看弹窗进度; 未下完再点同一集续查; 容量不足会明确提示。"
         content += ("\n收藏同步: 切到「收藏同步」线点选集即推送到 JavDB 账号"
-                    "(想看/看过/收藏演员/系列/片商/导演/存入清单), 结果看弹窗提示; 需 ext 已填 cookie。"
+                    "(想看/看过/收藏演员/系列/片商/导演/存入清单), 结果看弹窗提示; "
+                    "登录走映匣按站 Cookie (javdb.com) 优先, ext cookie 次之。"
                     "演员/导演名可点开其作品列表, 片商/系列/类别胶囊可点开对应列表。")
         content_bits = [content]
         sources = self._play_sources()
@@ -1049,11 +1124,17 @@ class Spider(_BaseSpider):
             nm = nm.replace("$", " ").replace("#", " ").strip()[:40]
             if nm and nm not in new_names:
                 new_names.append(nm)
-        for nm in new_names:
-            if self._norm_list_name(nm) in existing_norm:
-                continue
-            sync_eps.append(("新建清单「" + nm + "」并存入$sync:newlist:" + vid
-                             + ":" + urllib.parse.quote(nm, safe="")))
+        if lists_verified:
+            # 验到登录态/清单页且同名真不存在, 才给新建集
+            for nm in new_names:
+                if self._norm_list_name(nm) in existing_norm:
+                    continue
+                sync_eps.append(("新建清单「" + nm + "」并存入$sync:newlist:" + vid
+                                 + ":" + urllib.parse.quote(nm, safe="")))
+        else:
+            # 枚举没验到: 不冒充不存在给新建 (已有清单会被误判),
+            # 给可见未确认集, 点它重枚举并弹窗说明。
+            sync_eps.append("⚠清单未确认(登录态未验到,点此重查)$sync:checklists:" + vid)
         lines = lines + [("收藏同步", "#".join(sync_eps))]
         def credit(kind, links, fallback=""):
             parts = []
@@ -1106,7 +1187,7 @@ class Spider(_BaseSpider):
             return self._play_magnet(raw, size)
         return {"parse": 0, "url": "", "header": {}, "msg": "无播放线"}
 
-    # ---------- 收藏同步 (写 ji 账号, ext cookie 会话) ----------
+    # ---------- 收藏同步 (写 ji 账号, 按站 cookie 优先/ext 次之) ----------
     # 接口实证 (EmbySkin 源码): 演员收藏 POST /actors/<slug>/collect,
     # 想看 POST /v/<id>/reviews/want_to_watch, 看过 POST /v/<id>/reviews
     # video_review[status]=watched; 均带 authenticity_token + X-CSRF-Token。
@@ -1193,61 +1274,110 @@ class Spider(_BaseSpider):
     @staticmethod
     def _parse_user_lists_page(page_html):
         """/users/lists 索引页 -> [(id, 名, False)]; 链接 list_detail?id=
-        或 /lists/<id>, 排除 remove/edit/favorite 动作链接。"""
+        或 /lists/<id> (含 &amp; 转义), 名取链接文本、空则 title/
+        aria-label, 排除 remove/edit/favorite 动作链接与动作词。"""
         out, seen = [], set()
-        for m in re.finditer(r'<a[^>]+href=["\']([^"\']*(?:list_detail\?id=|/lists/)([A-Za-z0-9_-]+)[^"\']*)["\'][^>]*>(.*?)</a>',
-                             page_html or "", re.S | re.I):
-            href, lid, name = m.group(1), m.group(2), _clean(m.group(3))
-            if lid in seen or not name:
+        for m in re.finditer(r'<a\b([^>]*)>(.*?)</a>', page_html or "",
+                             re.S | re.I):
+            attrs, chunk = m.group(1), m.group(2)
+            href = _html.unescape(Spider._attr("<a" + attrs + ">", "href"))
+            lm = re.search(r'(?:list_detail\?[^"\']*?\bid=|/lists/)'
+                           r'([A-Za-z0-9_-]+)', href)
+            if not lm:
                 continue
-            if re.search(r'remove_list|edit_list|favorite_lists', href):
+            lid = lm.group(1)
+            if lid in seen or re.search(
+                    r'remove_list|edit_list|favorite_lists|/edit\b|/remove\b',
+                    href):
                 continue
-            name = re.sub(r'[\s·]*[（(]\d+[）)]\s*$', '', name).strip()
+            name = _clean(chunk)
             if not name:
+                tag = "<a" + attrs + ">"
+                name = _clean(Spider._attr(tag, "title")
+                              or Spider._attr(tag, "aria-label"))
+            name = re.sub(r'[\s·]*[（(]\d+\s*(?:部|个|項|项)?[）)]\s*$',
+                          '', name).strip()
+            if not name or name in ("编辑", "編輯", "删除", "刪除",
+                                    "移除", "收藏", "取消收藏"):
                 continue
             seen.add(lid)
             out.append((lid, name, False))
         return out
 
-    def _fetch_user_lists(self):
-        ck = getattr(self, "_cookie", "") or ""
-        if not ck or "REPLACE_WITH" in ck:
-            return []
-        out, seen = [], set()
+    def _fetch_user_lists_state(self):
+        """枚举 /users/lists; 回 (lists, verified)。不拿 ext 是否为空
+        当门: 宿主按站注入优先、ext 次之 (见 _get_text auth)。
+        verified = 验到登录态的清单页 (有清单/登出/清单页标记且非
+        登录墙/CF/空), 此时枚举为空才算真没有清单。"""
+        out, seen, verified = [], set(), False
         for page in range(1, 6):
             try:
                 page_html, _ = self._get_text(
                     self._host + "/users/lists" +
-                    (("?page=" + str(page)) if page > 1 else ""))
+                    (("?page=" + str(page)) if page > 1 else ""),
+                    auth=True)
             except Exception:
                 break
-            got = self._parse_user_lists_page(page_html)
+            h = page_html or ""
+            if not h or self._cf_blocked_text(h) or self._login_wall_text(h):
+                break
+            got = self._parse_user_lists_page(h)
+            if got or self._logged_in_text(h) or re.search(
+                    r"我的清单|我的清單|建立清单|建立清單|新建清单|新建清單", h):
+                verified = True
             new = [x for x in got if x[0] not in seen]
             for x in new:
                 seen.add(x[0]); out.append(x)
-            if not new or "pagination-next" not in (page_html or ""):
+            has_next = bool(re.search(
+                r'pagination-next|rel=["\']next|下一页|下一頁', h))
+            if not new or not (has_next or len(got) >= 20):
                 break
-        return out
+        return out, verified
+
+    def _fetch_user_lists(self):
+        return self._fetch_user_lists_state()[0]
 
     @staticmethod
     def _merge_lists(*groups):
-        out, pos = [], {}
+        """按 id 合并, 同名 (归一化) 不同 id 也合并 (弹窗 id 与清单页
+        id 形状可能不同, 同一清单不能出两集/误判不存在); 先到者
+        id 优先 (表单/弹窗 id 是 save 接口要的), checked 取或。"""
+        out, by_id, by_name = [], {}, {}
         for group in groups:
             for lid, name, checked in group or []:
-                if lid in pos:
-                    i = pos[lid]
-                    old_name, old_checked = out[i][1], out[i][2]
-                    out[i] = (lid, name if (name and name != lid) else old_name,
+                norm = Spider._norm_list_name(name) if name and name != lid else ""
+                i = by_id.get(lid)
+                if i is None and norm:
+                    i = by_name.get(norm)
+                if i is not None:
+                    old_id, old_name, old_checked = out[i]
+                    keep_name = name if (name and name != lid) else old_name
+                    out[i] = (old_id, keep_name,
                               bool(checked or old_checked))
+                    by_id[lid] = i
+                    if norm:
+                        by_name[norm] = i
                 else:
-                    pos[lid] = len(out)
+                    by_id[lid] = len(out)
+                    if norm:
+                        by_name[norm] = len(out)
                     out.append((lid, name, bool(checked)))
         return out
 
+    def _all_user_lists_state(self, page_html):
+        """详情弹窗/表单 + /users/lists 合并; 回 (lists, verified)。
+        弹窗/表单/save 接口在详情页出现即验到登录态; 否则看清单页。"""
+        form_lists = self._parse_save_list_form(page_html)[1]
+        modal_lists = self._parse_modal_lists(page_html)
+        fetched, verified = self._fetch_user_lists_state()
+        lists = self._merge_lists(form_lists, modal_lists, fetched)
+        if lists or verified or re.search(
+                r"modal-save-list|save_video_to_list", page_html or ""):
+            verified = True
+        return lists, verified
+
     def _all_user_lists(self, page_html):
-        return self._merge_lists(self._parse_save_list_form(page_html)[1],
-                                 self._parse_modal_lists(page_html),
-                                 self._fetch_user_lists())
+        return self._all_user_lists_state(page_html)[0]
 
     @staticmethod
     def _discover_save_list_url(page_html):
@@ -1333,68 +1463,83 @@ class Spider(_BaseSpider):
             return "uncollect", found["uncollect"]
         return None, ""
 
+    def _post(self, url, headers, post_type, data, pairs=None):
+        """POST: 先宿主 cookie:True 无显式 Cookie 头 (按站注入优先),
+        明确未登录/CF/无响应且 ext 有 cookie 时才带 ext 重试一次
+        (想看/看过/收藏/存入均幂等, 新建撞名有同名回收), 最后
+        requests 带 ext。回 (code, text)。"""
+        ext = self._ext_cookie()
+        attempts = ["", ext] if ext else [""]
+        last = None
+        for ck in attempts:
+            hdrs = dict(headers)
+            if ck:
+                hdrs["Cookie"] = ck
+            got = self._host_req(url, {"headers": hdrs, "cookie": True,
+                                       "timeout": 30000, "method": "post",
+                                       "postType": post_type, "data": data})
+            if got is None:
+                break
+            last = got
+            code, text = got
+            auth_fail = (code in (0, 401, 403)
+                         or self._login_wall_text(text)
+                         or self._cf_blocked_text(text)
+                         or bool(re.search(r"sign_in", text or "")))
+            if not auth_fail or not ext or ck == ext:
+                return got
+        if last is not None and last[0] != 0:
+            return last
+        # 宿主不可用/无响应: requests 只能带 ext cookie
+        hdrs = dict(headers)
+        if ext:
+            hdrs["Cookie"] = ext
+        try:
+            import requests
+            if pairs is not None:
+                r = requests.post(url, headers=hdrs, data=pairs, timeout=20,
+                                  allow_redirects=False)
+            else:
+                r = requests.post(url, headers=hdrs, json=data, timeout=20,
+                                  allow_redirects=False)
+            return r.status_code, r.text or ""
+        except Exception as e:
+            return last if last is not None else (0, str(e))
+
     def _post_form(self, url, pairs, referer):
-        """POST 表单 (pairs 可重复键)。回 (code, text)。宿主优先, 重复键走 requests。"""
+        """POST 表单 (pairs 可重复键)。回 (code, text)。"""
         headers = {"User-Agent": UA, "Referer": referer, "Origin": self._host,
                    "X-Requested-With": "XMLHttpRequest",
                    "Accept": "*/*;q=0.5, text/javascript, application/javascript",
                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
-        if getattr(self, "_cookie", ""):
-            headers["Cookie"] = self._cookie
         csrf = dict(pairs).get("authenticity_token", "")
         if csrf:
             headers["X-CSRF-Token"] = csrf
         keys = [k for k, _ in pairs]
-        net = getattr(self, "net", None)
-        if net is not None and len(set(keys)) == len(keys):
+        if len(set(keys)) != len(keys):
+            # 重复键宿主 dict data 装不下, 直接 requests (带 ext);
+            # 按站 cookie 出不了宿主, 这条路只剩 ext, 明说在案。
+            hdrs = dict(headers)
+            if self._ext_cookie():
+                hdrs["Cookie"] = self._ext_cookie()
             try:
-                r = net.req(url, {"headers": headers, "cookie": True, "timeout": 30000,
-                                  "method": "post", "postType": "form",
-                                  "data": {k: str(v) for k, v in pairs}})
-                if isinstance(r, dict):
-                    text = r.get("content") or ""
-                    if isinstance(text, bytes):
-                        text = text.decode("utf-8", "ignore")
-                    return int(r.get("code") or 0), text
-            except Exception:
-                pass
-        try:
-            import requests
-            r = requests.post(url, headers=headers, data=pairs, timeout=20,
-                              allow_redirects=False)
-            return r.status_code, r.text or ""
-        except Exception as e:
-            return 0, str(e)
+                import requests
+                r = requests.post(url, headers=hdrs, data=pairs, timeout=20,
+                                  allow_redirects=False)
+                return r.status_code, r.text or ""
+            except Exception as e:
+                return 0, str(e)
+        return self._post(url, headers, "form",
+                          {k: str(v) for k, v in pairs}, pairs=pairs)
 
     def _post_json(self, url, obj, referer, csrf):
         headers = {"User-Agent": UA, "Referer": referer, "Origin": self._host,
                    "X-Requested-With": "XMLHttpRequest",
                    "Accept": "application/json, text/javascript, */*; q=0.01",
                    "Content-Type": "application/json; charset=UTF-8"}
-        if getattr(self, "_cookie", ""):
-            headers["Cookie"] = self._cookie
         if csrf:
             headers["X-CSRF-Token"] = csrf
-        net = getattr(self, "net", None)
-        if net is not None:
-            try:
-                r = net.req(url, {"headers": headers, "cookie": True,
-                                  "timeout": 30000, "method": "post",
-                                  "postType": "json", "data": obj})
-                if isinstance(r, dict):
-                    text = r.get("content") or ""
-                    if isinstance(text, bytes):
-                        text = text.decode("utf-8", "ignore")
-                    return int(r.get("code") or 0), text
-            except Exception:
-                pass
-        try:
-            import requests
-            r = requests.post(url, headers=headers, json=obj, timeout=20,
-                              allow_redirects=False)
-            return r.status_code, r.text or ""
-        except Exception as e:
-            return 0, str(e)
+        return self._post(url, headers, "json", obj)
 
     def _save_to_list(self, vid, target, page_html, csrf, detail_url,
                       form, lists, via_existing):
@@ -1432,7 +1577,8 @@ class Spider(_BaseSpider):
                 r"sign_in|請先登入|请先登录", text or ""):
             return {"parse": 0, "url": "", "header": {}, "msg": "✅ " + ok_msg}
         if code in (401, 403) or re.search(r"sign_in|請先登入|请先登录", text or ""):
-            msg = "同步失败: 登录态失效, 请重新抓 cookie 填回 ext 后重试"
+            msg = ("同步失败: 登录态失效, 检查映匣按站 Cookie (javdb.com) "
+                   "是否过期, 或 ext cookie, 更新后重试")
         else:
             msg = "同步失败: JavDB 回 HTTP %s, 稍后重试这一集" % code
         return {"parse": 0, "url": "", "header": {}, "msg": msg}
@@ -1440,20 +1586,33 @@ class Spider(_BaseSpider):
     def _sync_action(self, spec):
         parts = spec.split(":")
         kind = parts[0] if parts else ""
-        if not getattr(self, "_cookie", ""):
-            return {"parse": 0, "url": "", "header": {},
-                    "msg": "收藏同步需登录: ext 里还没有 cookie, 填好后重试"}
-        vid = parts[1] if kind in ("want", "watched", "list", "newlist") and len(parts) > 1 else \
+        # 不拿 ext 是否为空当门: 按站 cookie 由宿主注入、脚本看不见,
+        # 直接走宿主请求验登录态, ext 只作次选 (见 _get_text/_post)。
+        vid = parts[1] if kind in ("want", "watched", "list", "newlist",
+                                   "checklists") and len(parts) > 1 else \
             (parts[2] if kind in ("actor", "series", "maker", "director")
              and len(parts) > 2 else "")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", vid or ""):
             return {"parse": 0, "url": "", "header": {}, "msg": "同步失败: 影片 id 无效"}
         detail_url = self._host + "/v/" + vid
-        page_html, _ = self._get_text(detail_url)
+        page_html, _ = self._get_text(detail_url, auth=True)
         csrf = self._csrf(page_html)
+        if kind == "checklists":
+            lists, verified = self._all_user_lists_state(page_html)
+            if lists:
+                names = "、".join(n for _i, n, _c in lists[:10])
+                msg = "✅ 已验到 %d 个清单: %s; 重进详情点存入已有" % (len(lists), names)
+            elif verified:
+                msg = "✅ 登录态已验到, 账号里还没有清单; 重进详情点新建清单"
+            else:
+                msg = ("⚠ 清单仍未确认: 没验到登录态 (按站 Cookie 可能过期/"
+                       "域名不对, 或被盾), 没给新建集免得误判已有清单; "
+                       "检查映匣按站 Cookie (javdb.com) 后重进详情")
+            return {"parse": 0, "url": "", "header": {}, "msg": msg}
         if not csrf:
             return {"parse": 0, "url": "", "header": {},
-                    "msg": "同步失败: 详情页没拿到 CSRF (可能未登录或被盾), 重进详情再点"}
+                    "msg": ("同步失败: 详情页没拿到 CSRF (登录态未验到或被盾), "
+                            "检查映匣按站 Cookie (javdb.com)/ext cookie 后重进详情")}
         if kind == "want":
             code, text = self._post_form(detail_url + "/reviews/want_to_watch",
                                          [("authenticity_token", csrf)], detail_url)
@@ -1480,7 +1639,7 @@ class Spider(_BaseSpider):
                 return {"parse": 0, "url": "", "header": {},
                         "msg": "同步失败: %s id 无效" % label}
             entity_url = self._host + "/" + plural + "/" + slug
-            entity_html, _ = self._get_text(entity_url)
+            entity_html, _ = self._get_text(entity_url, auth=True)
             action, path = self._parse_collect_action(entity_html, plural, slug)
             if action == "uncollect":
                 return {"parse": 0, "url": "", "header": {},
@@ -1498,9 +1657,7 @@ class Spider(_BaseSpider):
                 code, text, "已收藏该%s, 账号收藏%s里可见" % (label, label))
         if kind in ("list", "newlist"):
             form, form_lists = self._parse_save_list_form(page_html)
-            lists = self._merge_lists(form_lists,
-                                      self._parse_modal_lists(page_html),
-                                      self._fetch_user_lists())
+            lists, lists_verified = self._all_user_lists_state(page_html)
             target = parts[2] if kind == "list" and len(parts) > 2 else ""
             via_existing = kind == "list"
             if kind == "newlist":
@@ -1510,6 +1667,12 @@ class Spider(_BaseSpider):
                 # 直接存入已有清单。详情已隐藏这类新建集, 这里兜旧详情。
                 target = self._find_list(lists, list_name)
                 via_existing = bool(target)
+                if not target and not lists_verified:
+                    # 没验到清单页就新建, 可能撞已有同名; 先明说不提交
+                    return {"parse": 0, "url": "", "header": {},
+                            "msg": ("新建清单未提交: 清单枚举没验到登录态, "
+                                    "不能确认「%s」不存在; 检查按站 Cookie 后"
+                                    "重进详情再点" % list_name)}
                 if not target:
                     nf = self._parse_new_list_form(page_html)
                     if not nf:
@@ -1529,12 +1692,10 @@ class Spider(_BaseSpider):
                     res = self._sync_result(code, text, "已新建清单「%s」" % list_name)
                     # 无论新建成功/撞名, 都重枚举 /users/lists 找 id 再存入
                     # (详情弹窗未必刷出, 旧版只重抓详情恒找不到)。
-                    page_html, _ = self._get_text(detail_url)
+                    page_html, _ = self._get_text(detail_url, auth=True)
                     csrf = self._csrf(page_html) or csrf
                     form, form_lists = self._parse_save_list_form(page_html)
-                    lists = self._merge_lists(
-                        form_lists, self._parse_modal_lists(page_html),
-                        self._fetch_user_lists())
+                    lists, _verified = self._all_user_lists_state(page_html)
                     target = self._find_list(lists, list_name)
                     if not target:
                         if dup or "✅" not in res["msg"]:
