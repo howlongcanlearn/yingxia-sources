@@ -113,6 +113,8 @@ class Spider(SpiderBase):
         self.brandDirector = ""
         self._ua = ('Mozilla'+'/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36')
         self.options = {}
+        self._last_err = ""
+        self._last_code = 0
 
     def init(self, extend=""):
         if isinstance(extend, dict):
@@ -144,7 +146,7 @@ class Spider(SpiderBase):
     def manualVideoCheck(self):
         return False
 
-    def _fetch(self, target_url, referer=""):
+    def _fetch(self, target_url, referer="", attempts=2):
         if not target_url:
             return {
                 "code": 0,
@@ -167,20 +169,24 @@ class Spider(SpiderBase):
             ('Co'+'nnection'): ("kee"+"p-alive")
         }
         last_err = ""
-        for attempt in range(2):
+        attempts = max(1, _to_int(attempts, 2))
+        for attempt in range(attempts):
+            url = target_url
+            if attempt >= 2 and "://getav.me/" in url:
+                url = url.replace("://getav.me/", "://www.getav.me/", 1)
             try:
                 resp = self.net.req(
-                    target_url,
+                    url,
                     {
                         "headers": headers,
-                        "timeout": TIMEOUT_MS,
+                        "timeout": TIMEOUT_MS if attempt == 0 else 10000,
                         "cookie": True,
                         "buffer": 3
                     }
                 )
             except Exception as e:
                 last_err = str(e)
-                if attempt == 0:
+                if attempt + 1 < attempts:
                     continue
                 return {
                     "code": -1,
@@ -191,7 +197,7 @@ class Spider(SpiderBase):
                 }
             if resp.get("error"):
                 last_err = str(resp.get("error"))
-                if attempt == 0:
+                if attempt + 1 < attempts:
                     continue
                 return {
                     "code": -1,
@@ -205,7 +211,11 @@ class Spider(SpiderBase):
             if isinstance(raw, str):
                 raw = raw.encode("utf-8")
             if not 200 <= code < 300:
-                if code in (451, 403, 429) and attempt == 0:
+                # 403/429/451=CF挡, 503/52x=CF/源站故障 (2026-12-30
+                # 实测 getav.me 大量520+403), 都重试, 不能一次失败就空
+                if code in (403, 429, 451, 503, 520, 521, 522, 523,
+                            524, 525, 526) and attempt + 1 < attempts:
+                    last_err = "HTTP %s" % code
                     continue
                 try:
                     text = raw.decode("utf-8")
@@ -244,6 +254,19 @@ class Spider(SpiderBase):
                 text = raw.decode("utf-8")
             except Exception:
                 text = raw.decode("latin1", errors="ignore")
+            if ("Just a moment" in text or "Attention Required" in text
+                    or "challenges.cloudflare.com" in text
+                    or "cf-challenge" in text):
+                last_err = "Cloudflare 验证未通过 (HTTP %s 挑战页)" % code
+                if attempt + 1 < attempts:
+                    continue
+                return {
+                    "code": 403,
+                    "text": text,
+                    "bytes": b"",
+                    "err": last_err,
+                    ('f'+'inal_url'): target_url
+                }
             return {
                 "code": code,
                 "text": text,
@@ -259,8 +282,9 @@ class Spider(SpiderBase):
             ('fi'+'nal_url'): target_url
         }
 
-    def _api_json(self, path):
-        res = self._fetch(path)
+    def _api_json(self, path, attempts=2):
+        res = self._fetch(path, attempts=attempts)
+        self._last_code = _to_int(res.get("code"), 0)
         if res.get("err"):
             msg = res.get("err")
             try:
@@ -271,12 +295,58 @@ class Spider(SpiderBase):
                         msg = api_msg
             except Exception:
                 pass
+            self._last_err = str(msg)
             raise RuntimeError(msg)
         try:
             parsed = json.loads(res.get("text", ""))
         except Exception:
-            raise RuntimeError(('invalid'+' JSON'))
+            msg = "接口返回非 JSON (HTTP %s, %s 字节)" % (
+                self._last_code, len(res.get("text", "") or ""))
+            self._last_err = msg
+            raise RuntimeError(msg)
+        if isinstance(parsed, dict) and parsed.get("success") is False:
+            msg = str(parsed.get("message") or "接口返回失败")
+            self._last_err = msg
+            raise RuntimeError(msg)
+        self._last_err = ""
         return parsed
+
+    def _error_item(self, exc=None):
+        # 失败必须可见不许静默空; folder+search@ 让 JavDB 展开跳过
+        code = self._last_code
+        detail = str(exc or self._last_err or "").strip()
+        blocked = code in (403, 429, 451, 503, 520, 521, 522, 523,
+                           524, 525, 526) or "Cloudflare" in detail \
+            or "Chunked" in detail or "Network request failed" in detail \
+            or "Connection" in detail
+        if blocked:
+            name = ("⚠ GetAV 被 Cloudflare/源站挡住 (%s): 换节点后重试, "
+                    "getav.me 与 challenges.cloudflare.com 走同一节点, "
+                    "不要 DIRECT" % (detail or ("HTTP %s" % code)))
+            vid = "search@cf-blocked"
+        else:
+            name = "⚠ GetAV 接口失败 (%s): 换节点或稍后重试" % (
+                detail or "未知错误")
+            vid = "search@api-error"
+        return {
+            "vod_id": vid,
+            "vod_name": name,
+            "vod_pic": _placeholder_url("GetAV 失败", 640, 360, True),
+            "vod_remarks": "点此无内容, 处理后重新进入",
+            "vod_tag": "folder",
+            "style": {"type": "rect", "ratio": 1.78}
+        }
+
+    def _empty_item(self):
+        return {
+            "vod_id": "search@empty",
+            "vod_name": "⚠ GetAV 接口返回空 (HTTP 200, 0 条): "
+                        "源站异常或该分类暂无内容, 稍后重试",
+            "vod_pic": _placeholder_url("GetAV 空", 640, 360, True),
+            "vod_remarks": "不是加载中, 接口已返回",
+            "vod_tag": "folder",
+            "style": {"type": "rect", "ratio": 1.78}
+        }
 
     def _static_url(self, raw):
         if not raw:
@@ -635,16 +705,19 @@ class Spider(SpiderBase):
     def homeVideoContent(self):
         try:
             res = self._api_json(
-                ('/api/mo'+'vies?category=latest&sortBy=latest&limit=20&page=1&locale=zh')
+                ('/api/mo'+'vies?category=latest&sortBy=latest&limit=20&page=1&locale=zh'),
+                attempts=3
             )
-        except Exception:
-            return {"list": []}
+        except Exception as e:
+            return {"list": [self._error_item(e)]}
         movies = (res.get("data") or {}).get("movies") or []
         v_list = []
         for m in movies:
             card = self._movie_card(m)
             if card:
                 v_list.append(card)
+        if not v_list:
+            return {"list": [self._empty_item()]}
         return {"list": v_list}
 
     def categoryContent(self, tid, pg, filter, extend):
@@ -681,9 +754,9 @@ class Spider(SpiderBase):
             params["gender"] = gender
         path = ('/api/st'+'ars?') + urllib.parse.urlencode(params)
         try:
-            res = self._api_json(path)
-        except Exception:
-            return self._page_result([], page, 24, 1, 0)
+            res = self._api_json(path, attempts=3)
+        except Exception as e:
+            return self._page_result([self._error_item(e)], page, 24, 1, 1)
         data_obj = res.get("data") or {}
         stars = data_obj.get("stars") or []
         total, total_pages = self._pagination(data_obj)
@@ -735,6 +808,8 @@ class Spider(SpiderBase):
                     }
                 }
             )
+        if not v_list and page == 1:
+            v_list = [self._empty_item()]
         return self._page_result(v_list, page, 24, total_pages, total)
 
     def _folder_items(self, page, extend, kind, sub_type):
@@ -747,9 +822,9 @@ class Spider(SpiderBase):
         }
         path = "/api/" + kind + "?" + urllib.parse.urlencode(params)
         try:
-            res = self._api_json(path)
-        except Exception:
-            return self._page_result([], page, 100, 1, 0)
+            res = self._api_json(path, attempts=3)
+        except Exception as e:
+            return self._page_result([self._error_item(e)], page, 100, 1, 1)
         data_obj = res.get("data") or {}
         items = data_obj.get(kind) or []
         total, total_pages = self._pagination(data_obj)
@@ -796,6 +871,8 @@ class Spider(SpiderBase):
                     }
                 }
             )
+        if not v_list and page == 1:
+            v_list = [self._empty_item()]
         return self._page_result(v_list, page, 100, total_pages, total)
 
     def _subfolder(self, page, tid_text):
@@ -852,9 +929,9 @@ class Spider(SpiderBase):
             params["4k"] = "1"
         path = base_path + "?" + urllib.parse.urlencode(params)
         try:
-            res = self._api_json(path)
-        except Exception:
-            return self._page_result([], page, 40, 1, 0)
+            res = self._api_json(path, attempts=3)
+        except Exception as e:
+            return self._page_result([self._error_item(e)], page, 40, 1, 1)
         data_obj = res.get("data") or {}
         movies = data_obj.get("movies") or []
         total, total_pages = self._pagination(data_obj)
@@ -968,6 +1045,8 @@ class Spider(SpiderBase):
         if not movies:
             total = 0
             total_pages = 1
+            if page == 1:
+                v_list.append(self._empty_item())
         return self._page_result(v_list, page, 40, total_pages, total)
 
     def _category_movies(self, page, tid_text, extend):
@@ -989,9 +1068,9 @@ class Spider(SpiderBase):
             params["4k"] = "1"
         path = ("/api/"+"movies?") + urllib.parse.urlencode(params)
         try:
-            res = self._api_json(path)
-        except Exception:
-            return self._page_result([], page, 40, 1, 0)
+            res = self._api_json(path, attempts=3)
+        except Exception as e:
+            return self._page_result([self._error_item(e)], page, 40, 1, 1)
         data_obj = res.get("data") or {}
         movies = data_obj.get("movies") or []
         total, total_pages = self._pagination(data_obj)
@@ -1000,6 +1079,8 @@ class Spider(SpiderBase):
             card = self._movie_card(m)
             if card:
                 v_list.append(card)
+        if not v_list and page == 1:
+            v_list = [self._empty_item()]
         return self._page_result(v_list, page, 40, total_pages, total)
 
     def detailContent(self, ids):
@@ -1038,7 +1119,13 @@ class Spider(SpiderBase):
                 ('/api/'+'movies/') + urllib.parse.quote(code, safe="")
             )
         except Exception as e:
-            return {"list": [], "msg": str(e) or "详情解析失败"}
+            msg = str(e) or "详情解析失败"
+            if self._last_code in (403, 429, 451, 503, 520, 521, 522,
+                                   523, 524, 525, 526):
+                msg += (": GetAV 被 Cloudflare/源站挡住, 换节点后重试, "
+                        "getav.me 与 challenges.cloudflare.com "
+                        "走同一节点, 不要 DIRECT")
+            return {"list": [], "msg": msg}
         data = res.get("data") or {}
         if not data or not data.get("id"):
             return {"list": [], "msg": "影片不存在或已下架"}
@@ -1257,9 +1344,9 @@ class Spider(SpiderBase):
         }
         path = "/api/search?" + urllib.parse.urlencode(params)
         try:
-            res = self._api_json(path)
-        except Exception:
-            return self._page_result([], page, 40, 1, 0)
+            res = self._api_json(path, attempts=2)
+        except Exception as e:
+            return self._page_result([self._error_item(e)], page, 40, 1, 1)
         data_obj = res.get("data") or {}
         movies = data_obj.get("movies") or []
         total, total_pages = self._pagination(data_obj)
